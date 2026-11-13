@@ -20,8 +20,8 @@ jobs:
       min-age: 7d
       max-bump: minor
       prepare-command: >-
-        rustup toolchain install 1.98.1 --profile minimal --component clippy,rustfmt &&
-        rustup default 1.98.1 &&
+        rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt &&
+        rustup default 1.100.0 &&
         pipx install uv==0.12.21
       validation-command: make check
       fail-on-blocked: false
