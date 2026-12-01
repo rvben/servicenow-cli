@@ -68,8 +68,10 @@ silently through Entra device SSO, even in a private window. Setup displays
 the resolved ServiceNow name and username after verifying the session. The CLI
 retains only cookies valid for the requested ServiceNow hostname and API path,
 validates them against the Table API, closes the private
-browser, and removes its temporary profile. Identity-provider cookies—including
-Microsoft Entra cookies—are never retained by the CLI. The resulting ServiceNow
+browser, and removes its temporary profile. Identity-provider cookies, including
+Microsoft Entra cookies, are never retained by the CLI. (A profile you choose to
+keep with `SERVICENOW_BROWSER_PROFILE` keeps them in that browser profile; see
+[reusing a sign-in](#reusing-a-sign-in).) The resulting ServiceNow
 cookie and anti-CSRF user token are protected like any other credential. This uses
 [ServiceNow's documented support for binding REST requests to an existing
 session with cookies](https://www.servicenow.com/docs/r/api-reference/rest-api-explorer/c_RESTAPI.html).
@@ -98,6 +100,45 @@ avoids accidentally repeating a write whose outcome is uncertain.
 It also does not run a hidden keepalive process: instance inactivity and
 absolute-lifetime policies remain authoritative. Use managed OAuth when access
 must remain available without an interactive browser session.
+
+### Reusing a sign-in
+
+Each browser sign-in starts from an empty profile, so the identity provider asks
+for your password and MFA every time. To keep the identity provider's session
+between sign-ins, point `SERVICENOW_BROWSER_PROFILE` at a directory the browser
+can keep:
+
+```sh
+export SERVICENOW_BROWSER_PROFILE="$HOME/.local/share/sso-browser"
+servicenow auth login --profile work --method browser
+```
+
+The next sign-in then usually completes without a prompt. Other tools that sign
+in through a browser profile, such as `SHAREPOINT_BROWSER_PROFILE` for
+sharepoint-cli, can point at the same directory to share that session.
+
+- The browser opens a normal window instead of a private one, because a private
+  window never writes its cookies to the profile. The CLI still retains only the
+  ServiceNow cookie and user token; the identity provider's cookies stay in the
+  browser profile.
+- Answer Yes when Microsoft asks "Stay signed in?". A session-only sign-in is
+  not guaranteed to survive to the next run.
+- The CLI closes the browser cleanly after sign-in so its cookies reach the
+  profile on disk.
+- Use a directory of its own, not a browser's everyday profile: Chrome refuses
+  automation on its default profile directory, and that browser would hold the
+  profile while it is open.
+- The directory must be yours and accessible only to you, because it holds
+  sign-in cookies. A missing directory is created with mode 0700; one owned by
+  another user or readable by other users is refused. Access control lists are
+  not checked, so do not place it under a shared folder.
+- Use the same browser for every sign-in on the profile (set
+  `SERVICENOW_BROWSER`, and the matching variable of any tool sharing it):
+  Chrome and Edge encrypt their cookies with different keys.
+- Only one browser can use a profile at a time. If the profile is open in
+  another window, sign-in stops and asks you to close it.
+- Supported with Chrome, Edge, and Chromium on Linux, macOS, and inside WSL. It
+  is refused with Firefox, on Windows, and with the Windows bridge from WSL.
 
 ## WSL2 and headless Linux
 

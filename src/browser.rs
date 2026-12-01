@@ -127,11 +127,17 @@ pub async fn browser_login_with_progress(
         reported: HashSet::new(),
     };
 
+    let profile = browser_profile_setting();
     let session = match select_browser_backend()? {
         BrowserBackend::Native(browser) => {
-            native_browser_cookie_with_progress(&site_url, browser, &mut progress).await?
+            native_browser_cookie_with_progress(&site_url, browser, profile, &mut progress).await?
         }
         BrowserBackend::WindowsBridge(browser) => {
+            if profile.is_some() {
+                return Err(ApiError::InvalidInput(format!(
+                    "{BROWSER_PROFILE_ENV} is not supported on Windows or with a Windows browser started from WSL; unset it, or on WSL install Chrome, Edge, or Chromium inside the Linux distribution"
+                )));
+            }
             windows_browser_cookie(&site_url, browser.as_deref(), &mut progress).await?
         }
     };
@@ -154,72 +160,227 @@ struct BrowserSession {
 async fn native_browser_cookie_with_progress(
     site_url: &str,
     browser: PathBuf,
+    profile: Option<PathBuf>,
     progress: &mut ProgressReporter<'_>,
 ) -> Result<BrowserSession, ApiError> {
     if is_firefox(&browser) {
+        if profile.is_some() {
+            return Err(ApiError::InvalidInput(format!(
+                "{BROWSER_PROFILE_ENV} works only with Chrome, Edge, or Chromium; unset it or set SERVICENOW_BROWSER to one of them"
+            )));
+        }
         firefox_browser_cookie(site_url, &browser, progress).await
     } else {
-        chromium_browser_cookie(site_url, &browser, progress).await
+        let profile =
+            match profile {
+                Some(directory) => ProfileDir::persistent(&directory)?,
+                None => ProfileDir::Throwaway(throwaway_profile_builder().tempdir().map_err(
+                    |error| ApiError::Other(format!("failed to create browser profile: {error}")),
+                )?),
+            };
+        chromium_browser_cookie(site_url, browser.as_path(), profile, progress).await
     }
 }
 
 async fn chromium_browser_cookie(
     site_url: &str,
     browser: &Path,
+    profile: ProfileDir,
     progress: &mut ProgressReporter<'_>,
 ) -> Result<BrowserSession, ApiError> {
-    let private_mode = private_browsing_argument(browser);
-    let profile = throwaway_profile_builder()
-        .tempdir()
-        .map_err(|error| ApiError::Other(format!("failed to create browser profile: {error}")))?;
     progress.report(BrowserProgress::StartingPrivateBrowser);
 
     #[cfg(unix)]
-    {
+    let session = {
         // The pipe transport never opens a TCP port, so no other local
         // process can reach this sign-in channel regardless of file or
         // profile permissions.
         let (child, pipe) = spawn_browser_with_cdp_pipe(
             browser,
-            [
-                "--remote-debugging-pipe".into(),
-                format!("--user-data-dir={}", profile.path().display()),
-                "--no-first-run".into(),
-                "--no-default-browser-check".into(),
-                "--disable-sync".into(),
-                private_mode.into(),
-                "--new-window".into(),
-                login_url(site_url),
-            ],
+            chromium_arguments(
+                browser,
+                &profile,
+                ["--remote-debugging-pipe".into()],
+                site_url,
+            ),
         )?;
         progress.report(BrowserProgress::PrivateBrowserOpened);
         let mut process = NativeBrowser { child, profile };
         progress.report(BrowserProgress::WaitingForBrowserChannel);
         progress.report(BrowserProgress::BrowserChannelReady);
-        wait_for_cdp_pipe_session(pipe, site_url, Some(&mut process), progress).await
-    }
+        match wait_for_cdp_pipe_session(pipe, site_url, Some(&mut process), progress).await {
+            Ok(session) => Ok(session),
+            Err(error) => Err(process.explain_failure(error).await),
+        }
+    };
     #[cfg(not(unix))]
-    {
+    let session = {
+        let launched = SystemTime::now();
         let child = spawn_browser(
             browser,
-            [
-                "--remote-debugging-port=0".into(),
-                "--remote-debugging-address=127.0.0.1".into(),
-                format!("--user-data-dir={}", profile.path().display()),
-                "--no-first-run".into(),
-                "--no-default-browser-check".into(),
-                "--disable-sync".into(),
-                private_mode.into(),
-                "--new-window".into(),
-                login_url(site_url),
-            ],
+            chromium_arguments(
+                browser,
+                &profile,
+                [
+                    "--remote-debugging-port=0".into(),
+                    "--remote-debugging-address=127.0.0.1".into(),
+                ],
+                site_url,
+            ),
         )?;
         progress.report(BrowserProgress::PrivateBrowserOpened);
         let mut process = NativeBrowser { child, profile };
         progress.report(BrowserProgress::WaitingForBrowserChannel);
-        let websocket_url = wait_for_debugger(&mut process).await?;
-        progress.report(BrowserProgress::BrowserChannelReady);
-        wait_for_cdp_session(&websocket_url, site_url, Some(&mut process), progress).await
+        let session = match wait_for_debugger(&mut process, launched).await {
+            Ok(websocket_url) => {
+                progress.report(BrowserProgress::BrowserChannelReady);
+                wait_for_cdp_session(&websocket_url, site_url, Some(&mut process), progress).await
+            }
+            Err(error) => Err(error),
+        };
+        match session {
+            Ok(session) => Ok(session),
+            Err(error) => Err(process.explain_failure(error).await),
+        }
+    };
+    session
+}
+
+/// Chromium's command line for a sign-in window. A throwaway profile opens a
+/// private window so nothing outlives the sign-in; a persistent profile opens
+/// a normal one, because a private window never writes its cookies to the
+/// profile and single sign-on would not carry over to the next run.
+fn chromium_arguments(
+    browser: &Path,
+    profile: &ProfileDir,
+    transport: impl IntoIterator<Item = String>,
+    site_url: &str,
+) -> Vec<String> {
+    let mut arguments: Vec<String> = transport.into_iter().collect();
+    arguments.extend([
+        format!("--user-data-dir={}", profile.path().display()),
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "--disable-sync".into(),
+    ]);
+    if matches!(profile, ProfileDir::Throwaway(_)) {
+        arguments.push(private_browsing_argument(browser).into());
+    }
+    arguments.extend(["--new-window".into(), login_url(site_url)]);
+    arguments
+}
+
+/// Names a Chromium profile directory to keep between sign-ins, so the
+/// identity provider's single sign-on session carries over to the next one.
+pub const BROWSER_PROFILE_ENV: &str = "SERVICENOW_BROWSER_PROFILE";
+
+fn browser_profile_setting() -> Option<PathBuf> {
+    std::env::var_os(BROWSER_PROFILE_ENV)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Chromium writes the debugging endpoint of a running browser here. A kept
+/// profile can hold one left by an earlier run, or the live one of another
+/// tool's browser, so only a file written after this launch is trusted and no
+/// file is ever removed.
+#[cfg(not(unix))]
+const DEVTOOLS_ACTIVE_PORT: &str = "DevToolsActivePort";
+
+/// Where a sign-in browser keeps its profile.
+enum ProfileDir {
+    /// Created for one sign-in and deleted with everything in it afterwards.
+    Throwaway(tempfile::TempDir),
+    /// Named by `SERVICENOW_BROWSER_PROFILE` and kept, cookies included.
+    Persistent(PathBuf),
+}
+
+impl ProfileDir {
+    /// Opens `directory` as a kept profile, creating it private to the current
+    /// user when it is missing. A directory another local account owns or can
+    /// reach is refused, also right after creating it (some file systems
+    /// ignore the requested mode): it holds the identity provider's sign-in
+    /// cookies.
+    fn persistent(directory: &Path) -> Result<Self, ApiError> {
+        if directory.to_str().is_none() {
+            return Err(ApiError::InvalidInput(format!(
+                "{BROWSER_PROFILE_ENV} {} is not valid UTF-8, which the browser command line needs; choose another directory",
+                directory.display()
+            )));
+        }
+        let read_error = |error: std::io::Error| {
+            ApiError::Other(format!(
+                "failed to read browser profile {}: {error}",
+                directory.display()
+            ))
+        };
+        match std::fs::metadata(directory) {
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder.create(directory).map_err(|error| {
+                    ApiError::Other(format!(
+                        "failed to create browser profile {}: {error}",
+                        directory.display()
+                    ))
+                })?;
+            }
+            Err(error) => return Err(read_error(error)),
+        }
+        let metadata = std::fs::metadata(directory).map_err(read_error)?;
+        if !metadata.is_dir() {
+            return Err(ApiError::InvalidInput(format!(
+                "{BROWSER_PROFILE_ENV} {} is not a directory",
+                directory.display()
+            )));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            // SAFETY: geteuid has no preconditions and cannot fail.
+            if metadata.uid() != unsafe { libc::geteuid() } {
+                return Err(ApiError::InvalidInput(format!(
+                    "{BROWSER_PROFILE_ENV} {} is owned by another user and would expose sign-in cookies; choose a directory of your own",
+                    directory.display()
+                )));
+            }
+            let mode = metadata.permissions().mode() & 0o777;
+            if mode & 0o077 != 0 {
+                return Err(ApiError::InvalidInput(format!(
+                    "{BROWSER_PROFILE_ENV} {} is accessible to other users (mode {mode:o}) and would expose sign-in cookies; run `chmod 700 {}`",
+                    directory.display(),
+                    directory.display()
+                )));
+            }
+        }
+        Ok(Self::Persistent(directory.to_path_buf()))
+    }
+
+    fn path(&self) -> &Path {
+        match self {
+            Self::Throwaway(directory) => directory.path(),
+            Self::Persistent(directory) => directory,
+        }
+    }
+
+    /// Whether another browser holds this kept profile. Chromium marks a
+    /// profile in use with `SingletonLock` (a symbolic link on Linux and
+    /// macOS) or `lockfile` (Windows), and a second browser started on it
+    /// exits at once. Chromium recovers a lock left by a crashed browser
+    /// itself, so the lock is consulted only after the browser has exited.
+    fn locked(&self) -> bool {
+        match self {
+            Self::Throwaway(_) => false,
+            Self::Persistent(directory) => ["SingletonLock", "lockfile"]
+                .iter()
+                .any(|name| std::fs::symlink_metadata(directory.join(name)).is_ok()),
+        }
     }
 }
 
@@ -247,7 +408,10 @@ async fn firefox_browser_cookie(
         ],
     )?;
     progress.report(BrowserProgress::BrowserProfileOpened);
-    let mut process = NativeBrowser { child, profile };
+    let mut process = NativeBrowser {
+        child,
+        profile: ProfileDir::Throwaway(profile),
+    };
     progress.report(BrowserProgress::WaitingForBrowserChannel);
     let socket = wait_for_bidi_socket(&mut process).await?;
     let mut probe = BidiProbe::start(socket).await?;
@@ -462,11 +626,15 @@ async fn wait_for_cdp_pipe_session(
     process: Option<&mut NativeBrowser>,
     progress: &mut ProgressReporter<'_>,
 ) -> Result<BrowserSession, ApiError> {
+    let mut process = process;
     let mut probe = CdpProbe {
         channel: pipe,
         id: 0,
     };
-    wait_for_browser_session(&mut probe, site_url, process, progress).await
+    let session =
+        wait_for_browser_session(&mut probe, site_url, process.as_deref_mut(), progress).await;
+    probe.close(process).await;
+    session
 }
 
 #[cfg(test)]
@@ -477,7 +645,8 @@ async fn native_browser_cookie(site_url: &str) -> Result<BrowserSession, ApiErro
         reported: HashSet::new(),
     };
     let browser = find_native_browser(std::env::var_os("SERVICENOW_BROWSER").as_deref())?;
-    native_browser_cookie_with_progress(site_url, browser, &mut progress).await
+    native_browser_cookie_with_progress(site_url, browser, browser_profile_setting(), &mut progress)
+        .await
 }
 
 fn executable_name(browser: &Path) -> String {
@@ -503,7 +672,7 @@ fn private_browsing_argument(browser: &Path) -> &'static str {
 
 struct NativeBrowser {
     child: Child,
-    profile: tempfile::TempDir,
+    profile: ProfileDir,
 }
 
 impl NativeBrowser {
@@ -518,7 +687,40 @@ impl NativeBrowser {
             ))),
         }
     }
+
+    /// Waits up to `limit` for the browser to exit; true once it has.
+    async fn wait_for_exit(&mut self, limit: Duration) -> bool {
+        let started = Instant::now();
+        loop {
+            if !matches!(self.child.try_wait(), Ok(None)) {
+                return true;
+            }
+            if started.elapsed() >= limit {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Replaces a failed sign-in's error with the reason when the browser
+    /// exited because another browser already holds the kept profile.
+    async fn explain_failure(&mut self, error: ApiError) -> ApiError {
+        if !matches!(self.profile, ProfileDir::Persistent(_)) {
+            return error;
+        }
+        if self.wait_for_exit(BROWSER_EXIT_TIMEOUT).await && self.profile.locked() {
+            return ApiError::Auth(format!(
+                "browser profile {} is in use by another browser window; close it and run `servicenow auth login` again",
+                self.profile.path().display()
+            ));
+        }
+        error
+    }
 }
+
+/// How long a browser gets to exit after it is asked to close, before it is
+/// killed.
+const BROWSER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 impl Drop for NativeBrowser {
     fn drop(&mut self) {
@@ -532,15 +734,21 @@ impl Drop for NativeBrowser {
 /// profile directory. Only used on non-Unix platforms; Unix uses
 /// `spawn_browser_with_cdp_pipe` instead, which never opens a TCP port.
 #[cfg(not(unix))]
-async fn wait_for_debugger(process: &mut NativeBrowser) -> Result<String, ApiError> {
+async fn wait_for_debugger(
+    process: &mut NativeBrowser,
+    launched: SystemTime,
+) -> Result<String, ApiError> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
         .build()?;
     let started = Instant::now();
     loop {
         process.ensure_running()?;
-        if let Ok(active_port) =
-            std::fs::read_to_string(process.profile.path().join("DevToolsActivePort"))
+        let active_port = process.profile.path().join(DEVTOOLS_ACTIVE_PORT);
+        if std::fs::metadata(&active_port)
+            .and_then(|metadata| metadata.modified())
+            .is_ok_and(|written| written >= launched)
+            && let Ok(active_port) = std::fs::read_to_string(&active_port)
             && let Some(port) = active_port.lines().next()
             && port.parse::<u16>().is_ok()
         {
@@ -658,11 +866,15 @@ async fn wait_for_cdp_session(
     let (socket, _) = connect_async(websocket_url)
         .await
         .map_err(|error| ApiError::Other(format!("failed to connect to browser: {error}")))?;
+    let mut process = process;
     let mut probe = CdpProbe {
         channel: socket,
         id: 0,
     };
-    wait_for_browser_session(&mut probe, site_url, process, progress).await
+    let session =
+        wait_for_browser_session(&mut probe, site_url, process.as_deref_mut(), progress).await;
+    probe.close(process).await;
+    session
 }
 
 async fn wait_for_browser_session<P: SessionProbe>(
@@ -742,6 +954,21 @@ struct CdpProbe<C> {
 }
 
 impl<C: ProtocolChannel> CdpProbe<C> {
+    /// Asks the browser to close and waits for it to exit. A killed browser
+    /// may not have written this sign-in's cookies to its profile yet, which
+    /// loses the single sign-on session a kept profile exists to carry over.
+    async fn close(mut self, process: Option<&mut NativeBrowser>) {
+        let _ = tokio::time::timeout(
+            BROWSER_EXIT_TIMEOUT,
+            self.command("Browser.close", json!({}), None),
+        )
+        .await;
+        drop(self);
+        if let Some(process) = process {
+            process.wait_for_exit(BROWSER_EXIT_TIMEOUT).await;
+        }
+    }
+
     async fn command(
         &mut self,
         method: &str,
@@ -942,7 +1169,34 @@ fn evaluated_user_token(evaluated: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// How long the browser gets to answer one protocol command. A browser that
+/// keeps running without serving its automation channel (Chrome refuses one on
+/// its own default profile directory) would otherwise stall sign-in forever.
+const BROWSER_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn browser_command<C: ProtocolChannel>(
+    channel: &mut C,
+    id: u64,
+    request: Value,
+) -> Result<Value, ApiError> {
+    let method = request["method"]
+        .as_str()
+        .unwrap_or("a command")
+        .to_string();
+    tokio::time::timeout(
+        BROWSER_COMMAND_TIMEOUT,
+        answer_browser_command(channel, id, request),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        Err(ApiError::Other(format!(
+            "the browser did not answer `{method}` within {} seconds; close it and sign in again, and if {BROWSER_PROFILE_ENV} is set, make sure it names a directory of its own rather than a browser's everyday profile",
+            BROWSER_COMMAND_TIMEOUT.as_secs()
+        )))
+    })
+}
+
+async fn answer_browser_command<C: ProtocolChannel>(
     channel: &mut C,
     id: u64,
     request: Value,
@@ -1976,6 +2230,257 @@ mod tests {
         );
     }
 
+    /// A directory only the current user can reach, as a kept profile must be.
+    fn private_directory(path: &Path) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(path).unwrap();
+    }
+
+    #[test]
+    fn kept_profiles_open_a_normal_window_and_throwaway_profiles_a_private_one() {
+        let chrome = Path::new("/opt/google/chrome/chrome");
+        let parent = tempfile::tempdir().unwrap();
+        let kept = parent.path().join("kept");
+        private_directory(&kept);
+        let kept = ProfileDir::persistent(&kept).unwrap();
+        let throwaway = ProfileDir::Throwaway(throwaway_profile_builder().tempdir().unwrap());
+
+        let kept_arguments = chromium_arguments(
+            chrome,
+            &kept,
+            ["--remote-debugging-pipe".into()],
+            "https://x.test",
+        );
+        assert!(kept_arguments.contains(&format!("--user-data-dir={}", kept.path().display())));
+        assert!(
+            !kept_arguments
+                .iter()
+                .any(|argument| argument == "--incognito"),
+            "a private window never writes its cookies to the kept profile: {kept_arguments:?}"
+        );
+        let throwaway_arguments = chromium_arguments(
+            chrome,
+            &throwaway,
+            ["--remote-debugging-pipe".into()],
+            "https://x.test",
+        );
+        assert!(
+            throwaway_arguments
+                .iter()
+                .any(|argument| argument == "--incognito")
+        );
+        assert_eq!(kept_arguments.last(), throwaway_arguments.last());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_kept_profile_is_created_private_to_the_current_user() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("nested/sso-browser");
+        let profile = ProfileDir::persistent(&directory).unwrap();
+        assert_eq!(profile.path(), directory);
+        let mode = std::fs::metadata(&directory).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_profile_other_users_can_reach_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("shared");
+        std::fs::create_dir(&directory).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o750)).unwrap();
+        let Err(error) = ProfileDir::persistent(&directory) else {
+            panic!("a profile other users can read must be refused");
+        };
+        assert!(
+            matches!(error, ApiError::InvalidInput(ref message) if message.contains("accessible to other users (mode 750)") && message.contains("chmod 700")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn kept_profile_that_is_a_file_is_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let file = parent.path().join("profile");
+        std::fs::write(&file, "").unwrap();
+        let Err(error) = ProfileDir::persistent(&file) else {
+            panic!("a file cannot be a browser profile");
+        };
+        assert!(
+            matches!(error, ApiError::InvalidInput(ref message) if message.contains("is not a directory")),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn kept_profile_leaves_another_browsers_debugging_endpoint_alone() {
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("kept");
+        private_directory(&directory);
+        let endpoint = directory.join("DevToolsActivePort");
+        std::fs::write(&endpoint, "9222\n/devtools/browser/live\n").unwrap();
+
+        ProfileDir::persistent(&directory).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&endpoint).unwrap(),
+            "9222\n/devtools/browser/live\n",
+            "another tool's browser may be using the profile and its endpoint"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_profile_owned_by_another_user_is_refused() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let Err(error) = ProfileDir::persistent(Path::new("/")) else {
+            panic!("a directory another user owns must be refused");
+        };
+        assert!(
+            matches!(error, ApiError::InvalidInput(ref message) if message.contains("is owned by another user")),
+            "{error:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn kept_profile_path_that_is_not_utf8_is_refused() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent
+            .path()
+            .join(std::ffi::OsStr::from_bytes(b"kept-\xff"));
+        let Err(error) = ProfileDir::persistent(&directory) else {
+            panic!("a path the browser command line cannot carry must be refused");
+        };
+        assert!(
+            matches!(error, ApiError::InvalidInput(ref message) if message.contains("not valid UTF-8")),
+            "{error:?}"
+        );
+        assert!(!directory.exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_browser_that_stops_answering_fails_instead_of_hanging() {
+        struct Silent;
+        impl ProtocolChannel for Silent {
+            async fn send_text(&mut self, _text: String) -> Result<(), ApiError> {
+                Ok(())
+            }
+            async fn recv_text(&mut self) -> Result<Option<String>, ApiError> {
+                std::future::pending().await
+            }
+        }
+        let mut probe = CdpProbe {
+            channel: Silent,
+            id: 0,
+        };
+        let Err(error) = probe.command("Target.getTargets", json!({}), None).await else {
+            panic!("a silent browser cannot answer");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("did not answer `Target.getTargets`"),
+            "{error:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn firefox_refuses_a_kept_profile() {
+        let parent = tempfile::tempdir().unwrap();
+        let mut callback = |_| {};
+        let mut progress = ProgressReporter {
+            callback: &mut callback,
+            reported: HashSet::new(),
+        };
+        let Err(error) = native_browser_cookie_with_progress(
+            "https://x.test",
+            PathBuf::from("/usr/bin/firefox"),
+            Some(parent.path().join("kept")),
+            &mut progress,
+        )
+        .await
+        else {
+            panic!("Firefox cannot use a Chromium profile");
+        };
+        assert!(
+            matches!(error, ApiError::InvalidInput(ref message) if message.contains("only with Chrome, Edge, or Chromium")),
+            "{error:?}"
+        );
+        assert!(!parent.path().join("kept").exists());
+    }
+
+    /// Signs in with a stand-in browser that exits at once, as Chromium does
+    /// when another browser already holds its profile.
+    #[cfg(unix)]
+    async fn sign_in_with_a_browser_that_exits(profile: &Path) -> ApiError {
+        use std::os::unix::fs::PermissionsExt;
+
+        let bin = tempfile::tempdir().unwrap();
+        let browser = bin.path().join("chrome");
+        std::fs::write(&browser, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut callback = |_| {};
+        let mut progress = ProgressReporter {
+            callback: &mut callback,
+            reported: HashSet::new(),
+        };
+        let profile = ProfileDir::persistent(profile).unwrap();
+        let Err(error) =
+            chromium_browser_cookie("https://x.test", &browser, profile, &mut progress).await
+        else {
+            panic!("a browser that exits cannot complete a sign-in");
+        };
+        error
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_exiting_on_a_kept_profile_in_use_says_so() {
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("kept");
+        private_directory(&directory);
+        std::os::unix::fs::symlink("other-host-4242", directory.join("SingletonLock")).unwrap();
+
+        let error = sign_in_with_a_browser_that_exits(&directory).await;
+
+        assert!(
+            matches!(error, ApiError::Auth(ref message) if message.contains("is in use by another browser window")),
+            "{error:?}"
+        );
+        assert!(
+            directory.is_dir(),
+            "a kept profile must survive a failed sign-in"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn browser_exiting_on_an_unlocked_kept_profile_is_not_blamed_on_another_window() {
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("kept");
+        private_directory(&directory);
+
+        let error = sign_in_with_a_browser_that_exits(&directory).await;
+
+        assert!(!error.to_string().contains("in use"), "{error:?}");
+    }
+
     #[test]
     fn cookie_header_is_scoped_to_the_instance_and_api_path() {
         let document = json!({
@@ -2481,6 +2986,7 @@ mod tests {
                         }})
                     }
                     "Target.detachFromTarget" => json!({}),
+                    "Browser.close" => json!({}),
                     method => panic!("unexpected CDP method: {method}"),
                 };
                 socket
@@ -2491,7 +2997,9 @@ mod tests {
                     ))
                     .await
                     .unwrap();
-                if request["method"] == "Target.detachFromTarget" {
+                // The sign-in closes the browser instead of leaving it to be
+                // killed, so its cookies reach the profile on disk.
+                if request["method"] == "Browser.close" {
                     break;
                 }
             }
@@ -2607,6 +3115,7 @@ mod tests {
                         }})
                     }
                     "Target.detachFromTarget" => json!({}),
+                    "Browser.close" => json!({}),
                     method => panic!("unexpected CDP method: {method}"),
                 };
                 let mut reply = json!({"id": request["id"], "result": result})
@@ -2614,7 +3123,9 @@ mod tests {
                     .into_bytes();
                 reply.push(0);
                 event_writer.write_all(&reply).await.unwrap();
-                if request["method"] == "Target.detachFromTarget" {
+                // The sign-in closes the browser instead of leaving it to be
+                // killed, so its cookies reach the profile on disk.
+                if request["method"] == "Browser.close" {
                     break;
                 }
             }

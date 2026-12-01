@@ -454,6 +454,7 @@ profile. Environment variables are useful for ephemeral automation:
 | `SERVICENOW_TOKEN` | Bearer/OAuth access token |
 | `SERVICENOW_AUTH_TYPE` | `browser`, `basic`, `bearer`, or `oauth` |
 | `SERVICENOW_BROWSER` | `chrome`, `edge`, `chromium`, `firefox`, a platform executable path, or a `windows-*` WSL override |
+| `SERVICENOW_BROWSER_PROFILE` | Browser profile directory kept between browser sign-ins, so single sign-on carries over (see [reusing a sign-in](docs/authentication.md#reusing-a-sign-in)) |
 | `SERVICENOW_PROFILE` | Named profile |
 | `SERVICENOW_READ_ONLY` | Block all actual mutations when true |
 | `SERVICENOW_CACHE_DIR` | Override the metadata cache root |

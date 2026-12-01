@@ -51,5 +51,7 @@ libc = "0.2"
 
 [dev-dependencies]
 assert_cmd = "2"
+# Paused time lets timeout tests run instantly.
+tokio = { version = "1.54.1", features = ["test-util"] }
 predicates = "3"
 wiremock = "0.6"
