@@ -452,13 +452,15 @@ fn firefox_profile() -> std::io::Result<tempfile::TempDir> {
 /// `WebDriverBiDiServer.json`, or the profile's cookie database while
 /// sign-in is in progress.
 fn throwaway_profile_builder() -> tempfile::Builder<'static, 'static> {
-    let mut builder = tempfile::Builder::new();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let mut builder = tempfile::Builder::new();
         builder.permissions(std::fs::Permissions::from_mode(0o700));
+        builder
     }
-    builder
+    #[cfg(not(unix))]
+    tempfile::Builder::new()
 }
 
 fn login_url(site_url: &str) -> String {
@@ -2232,13 +2234,13 @@ mod tests {
 
     /// A directory only the current user can reach, as a kept profile must be.
     fn private_directory(path: &Path) {
-        let mut builder = std::fs::DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            std::fs::DirBuilder::new().mode(0o700).create(path).unwrap();
         }
-        builder.create(path).unwrap();
+        #[cfg(not(unix))]
+        std::fs::create_dir(path).unwrap();
     }
 
     #[test]
