@@ -8,6 +8,73 @@ use serde::{Deserialize, Serialize};
 use crate::api::ApiError;
 use crate::credentials::{self, StoredCredential};
 
+/// An environment variable users can set, as `servicenow schema` lists it.
+pub struct EnvVar {
+    pub name: &'static str,
+    pub description: &'static str,
+}
+
+/// Every environment variable meant for users, in the order of the README's
+/// configuration table.
+pub const ENVIRONMENT: &[EnvVar] = &[
+    EnvVar {
+        name: "SERVICENOW_INSTANCE",
+        description: "Instance name, hostname, or full base URL.",
+    },
+    EnvVar {
+        name: "SERVICENOW_USERNAME",
+        description: "Basic-auth username.",
+    },
+    EnvVar {
+        name: "SERVICENOW_PASSWORD",
+        description: "Basic-auth password.",
+    },
+    EnvVar {
+        name: "SERVICENOW_COOKIE",
+        description: "Ephemeral ServiceNow browser-session cookie.",
+    },
+    EnvVar {
+        name: "SERVICENOW_USER_TOKEN",
+        description: "Matching browser anti-CSRF token for write requests.",
+    },
+    EnvVar {
+        name: "SERVICENOW_TOKEN",
+        description: "Bearer/OAuth access token.",
+    },
+    EnvVar {
+        name: "SERVICENOW_AUTH_TYPE",
+        description: "browser, basic, bearer, or oauth.",
+    },
+    EnvVar {
+        name: "SERVICENOW_BROWSER",
+        description: "chrome, edge, chromium, firefox, a platform executable path, or a windows-* WSL override.",
+    },
+    EnvVar {
+        name: crate::browser::BROWSER_PROFILE_ENV,
+        description: "Browser profile directory kept between browser sign-ins, so single sign-on carries over.",
+    },
+    EnvVar {
+        name: "SERVICENOW_PROFILE",
+        description: "Named profile.",
+    },
+    EnvVar {
+        name: "SERVICENOW_READ_ONLY",
+        description: "Block all actual mutations when true.",
+    },
+    EnvVar {
+        name: "SERVICENOW_VERBOSE",
+        description: "Report secret-free browser sign-in milestones on stderr when true, like --verbose.",
+    },
+    EnvVar {
+        name: "SERVICENOW_CONFIG_DIR",
+        description: "Directory that holds config.toml, overriding the platform default.",
+    },
+    EnvVar {
+        name: "SERVICENOW_CACHE_DIR",
+        description: "Override the metadata cache root.",
+    },
+];
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthType {
@@ -631,6 +698,63 @@ fn parse_bool(value: &str) -> Result<bool, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The README's configuration table names the same variables as
+    /// `ENVIRONMENT`, in the same order.
+    #[test]
+    fn environment_matches_readme_table() {
+        let from_readme: Vec<&str> = include_str!("../README.md")
+            .lines()
+            .filter_map(|line| line.strip_prefix("| `SERVICENOW_"))
+            .map(|rest| rest.split('`').next().unwrap())
+            .collect();
+        let listed: Vec<&str> = ENVIRONMENT
+            .iter()
+            .map(|var| var.name.strip_prefix("SERVICENOW_").unwrap())
+            .collect();
+        assert!(listed.contains(&"BROWSER_PROFILE"));
+        assert_eq!(listed, from_readme);
+    }
+
+    /// Every SERVICENOW_* variable the source reads is in `ENVIRONMENT`, apart
+    /// from the test hook that freezes the TUI clock, and every listed one is read.
+    #[test]
+    fn environment_lists_every_variable_read() {
+        fn collect(dir: &Path, read: &mut std::collections::BTreeSet<String>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    collect(&path, read);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    let source = std::fs::read_to_string(&path).unwrap();
+                    for opener in [
+                        "env(\"",
+                        "var(\"",
+                        "var_os(\"",
+                        "env = \"",
+                        "_ENV: &str = \"",
+                    ] {
+                        for (at, _) in source.match_indices(opener) {
+                            let rest = &source[at + opener.len()..];
+                            let name = rest.split('"').next().unwrap();
+                            if name.starts_with("SERVICENOW_") {
+                                read.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut read = std::collections::BTreeSet::new();
+        collect(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut read,
+        );
+        assert!(read.remove("SERVICENOW_TUI_SNAPSHOT"), "test hook found");
+        let listed: std::collections::BTreeSet<String> =
+            ENVIRONMENT.iter().map(|var| var.name.to_string()).collect();
+        assert_eq!(listed, read);
+    }
 
     #[test]
     fn validates_profile_names() {

@@ -215,6 +215,12 @@ enum Command {
 #[derive(Subcommand)]
 enum AuthCommand {
     /// Sign in and store the credential securely when possible
+    ///
+    /// Browser sign-in uses Chrome, Edge, Chromium, or Firefox.
+    /// SERVICENOW_BROWSER picks one, and SERVICENOW_BROWSER_PROFILE names a
+    /// Chromium profile directory kept between sign-ins, so single sign-on
+    /// carries over. `servicenow schema` lists every environment variable
+    /// under environment.
     Login {
         /// Legacy positional profile name; prefer the global --profile option
         #[arg(value_name = "PROFILE", hide = true)]
@@ -4367,6 +4373,13 @@ fn command_document(command: &clap::Command, selected_path: Option<&str>) -> Val
         .as_object_mut()
         .expect("command schema is always an object");
     object.insert("schemaVersion".into(), Value::String("1.0".into()));
+    object.insert(
+        "environment".into(),
+        servicenow_cli::config::ENVIRONMENT
+            .iter()
+            .map(|var| serde_json::json!({"name": var.name, "description": var.description}))
+            .collect(),
+    );
     object.insert(
         "outputContract".into(),
         serde_json::json!({

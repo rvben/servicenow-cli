@@ -293,6 +293,18 @@ fn schema_is_offline_and_machine_readable() {
     assert_eq!(schema["schemaVersion"], "1.0");
     assert_eq!(schema["outputContract"]["listEnvelope"]["count"], "integer");
     assert!(schema["commands"].as_array().unwrap().len() >= 5);
+    let browser_profile = schema["environment"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|var| var["name"] == "SERVICENOW_BROWSER_PROFILE")
+        .expect("schema lists SERVICENOW_BROWSER_PROFILE");
+    assert!(
+        browser_profile["description"]
+            .as_str()
+            .unwrap()
+            .contains("single sign-on")
+    );
 }
 
 #[test]

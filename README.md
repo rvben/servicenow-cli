@@ -457,7 +457,11 @@ profile. Environment variables are useful for ephemeral automation:
 | `SERVICENOW_BROWSER_PROFILE` | Browser profile directory kept between browser sign-ins, so single sign-on carries over (see [reusing a sign-in](docs/authentication.md#reusing-a-sign-in)) |
 | `SERVICENOW_PROFILE` | Named profile |
 | `SERVICENOW_READ_ONLY` | Block all actual mutations when true |
+| `SERVICENOW_VERBOSE` | Report secret-free browser sign-in milestones on stderr when true, like `--verbose` |
+| `SERVICENOW_CONFIG_DIR` | Directory that holds `config.toml`, overriding the platform default |
 | `SERVICENOW_CACHE_DIR` | Override the metadata cache root |
+
+`servicenow schema` lists the same variables under `environment`.
 
 ```sh
 servicenow profile list
