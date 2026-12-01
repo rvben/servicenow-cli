@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [0.6.4](https://github.com/rvben/servicenow-cli/compare/v0.6.3...v0.6.4) - 2026-12-01
+
+### Added
+
+- **auth**: reuse a browser profile between browser sign-ins ([f42c0e3](https://github.com/rvben/servicenow-cli/commit/f42c0e32045bf498340512c5b0200ce879d0c277))
+
 ## [0.6.3](https://github.com/rvben/servicenow-cli/compare/v0.6.2...v0.6.3) - 2026-11-06
 
 ### Added
