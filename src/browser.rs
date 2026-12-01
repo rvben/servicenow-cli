@@ -215,7 +215,7 @@ async fn chromium_browser_cookie(
     };
     #[cfg(not(unix))]
     let session = {
-        let launched = SystemTime::now();
+        let previous_port = std::fs::read_to_string(profile.path().join(DEVTOOLS_ACTIVE_PORT)).ok();
         let child = spawn_browser(
             browser,
             chromium_arguments(
@@ -231,7 +231,7 @@ async fn chromium_browser_cookie(
         progress.report(BrowserProgress::PrivateBrowserOpened);
         let mut process = NativeBrowser { child, profile };
         progress.report(BrowserProgress::WaitingForBrowserChannel);
-        let session = match wait_for_debugger(&mut process, launched).await {
+        let session = match wait_for_debugger(&mut process, previous_port.as_deref()).await {
             Ok(websocket_url) => {
                 progress.report(BrowserProgress::BrowserChannelReady);
                 wait_for_cdp_session(&websocket_url, site_url, Some(&mut process), progress).await
@@ -724,6 +724,11 @@ impl NativeBrowser {
 /// killed.
 const BROWSER_EXIT_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// The same for a browser closing a kept profile, which it saves first: that
+/// can take several seconds, and killing it part-way loses the cookies the
+/// profile is kept for.
+const KEPT_PROFILE_EXIT_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl Drop for NativeBrowser {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -735,10 +740,18 @@ impl Drop for NativeBrowser {
 /// `DevToolsActivePort` file `--remote-debugging-port=0` writes into the
 /// profile directory. Only used on non-Unix platforms; Unix uses
 /// `spawn_browser_with_cdp_pipe` instead, which never opens a TCP port.
+///
+/// `previous` is what the file held before the launch: a file left by an
+/// earlier run, or by another browser still running on a kept profile, names
+/// that browser's endpoint. Every browser start writes a new endpoint path, so
+/// the file is ours once its contents differ. File times would not do: they
+/// come from a clock that can trail the one the launch is timed with. The
+/// browser is checked to be running first, so a file another browser writes
+/// after ours has exited is never taken.
 #[cfg(not(unix))]
 async fn wait_for_debugger(
     process: &mut NativeBrowser,
-    launched: SystemTime,
+    previous: Option<&str>,
 ) -> Result<String, ApiError> {
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(2))
@@ -747,10 +760,8 @@ async fn wait_for_debugger(
     loop {
         process.ensure_running()?;
         let active_port = process.profile.path().join(DEVTOOLS_ACTIVE_PORT);
-        if std::fs::metadata(&active_port)
-            .and_then(|metadata| metadata.modified())
-            .is_ok_and(|written| written >= launched)
-            && let Ok(active_port) = std::fs::read_to_string(&active_port)
+        if let Ok(active_port) = std::fs::read_to_string(&active_port)
+            && previous != Some(active_port.as_str())
             && let Some(port) = active_port.lines().next()
             && port.parse::<u16>().is_ok()
         {
@@ -967,7 +978,11 @@ impl<C: ProtocolChannel> CdpProbe<C> {
         .await;
         drop(self);
         if let Some(process) = process {
-            process.wait_for_exit(BROWSER_EXIT_TIMEOUT).await;
+            let limit = match process.profile {
+                ProfileDir::Persistent(_) => KEPT_PROFILE_EXIT_TIMEOUT,
+                ProfileDir::Throwaway(_) => BROWSER_EXIT_TIMEOUT,
+            };
+            process.wait_for_exit(limit).await;
         }
     }
 
@@ -2469,6 +2484,61 @@ mod tests {
             directory.is_dir(),
             "a kept profile must survive a failed sign-in"
         );
+    }
+
+    /// A browser asked to close a kept profile is given time to finish saving
+    /// it: Chrome can take several seconds, and killing it part-way loses the
+    /// cookies the profile is kept for.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn closing_a_kept_profile_lets_the_browser_finish_saving_it() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let address = listener.local_addr().unwrap();
+        let cdp = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut socket = accept_async(stream).await.unwrap();
+            let request = socket.next().await.unwrap().unwrap();
+            let request: Value = serde_json::from_str(request.to_text().unwrap()).unwrap();
+            assert_eq!(request["method"], "Browser.close");
+            socket
+                .send(Message::Text(
+                    json!({"id": request["id"], "result": {}})
+                        .to_string()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+        });
+        let (socket, _) = connect_async(format!("ws://{address}")).await.unwrap();
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("kept");
+        private_directory(&directory);
+        // Stands in for a browser that takes longer than a throwaway profile's
+        // grace period to write its profile and exit.
+        let child = std::process::Command::new("sh")
+            .args(["-c", "sleep 6; : > \"$0/closed-cleanly\""])
+            .arg(&directory)
+            .spawn()
+            .unwrap();
+        let mut process = NativeBrowser {
+            child,
+            profile: ProfileDir::persistent(&directory).unwrap(),
+        };
+
+        CdpProbe {
+            channel: socket,
+            id: 0,
+        }
+        .close(Some(&mut process))
+        .await;
+
+        assert!(
+            directory.join("closed-cleanly").exists(),
+            "the browser was killed before it finished closing"
+        );
+        cdp.await.unwrap();
     }
 
     #[cfg(unix)]
