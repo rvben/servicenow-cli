@@ -2,6 +2,16 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [0.6.5](https://github.com/rvben/servicenow-cli/compare/v0.6.4...v0.6.5) - 2026-12-02
+
+### Added
+
+- **schema**: list environment variables in schema and auth login help ([2526cd8](https://github.com/rvben/servicenow-cli/commit/2526cd8091bbeaf32c2fa25a2202931367eb840b))
+
+### Fixed
+
+- **auth**: refuse a browser profile held by a running browser before launching ([2dddfe3](https://github.com/rvben/servicenow-cli/commit/2dddfe3377ae513053f446e7aff76c636591154c))
+
 ## [0.6.4](https://github.com/rvben/servicenow-cli/compare/v0.6.3...v0.6.4) - 2026-12-01
 
 ### Added
