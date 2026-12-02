@@ -359,6 +359,12 @@ impl ProfileDir {
                 )));
             }
         }
+        // A browser started on a profile another browser holds hands the
+        // sign-in page to that browser's window and exits; refuse before
+        // starting one.
+        if profile_lock_held(directory) {
+            return Err(profile_in_use(directory));
+        }
         Ok(Self::Persistent(directory.to_path_buf()))
     }
 
@@ -369,19 +375,70 @@ impl ProfileDir {
         }
     }
 
-    /// Whether another browser holds this kept profile. Chromium marks a
-    /// profile in use with `SingletonLock` (a symbolic link on Linux and
-    /// macOS) or `lockfile` (Windows), and a second browser started on it
-    /// exits at once. Chromium recovers a lock left by a crashed browser
-    /// itself, so the lock is consulted only after the browser has exited.
-    fn locked(&self) -> bool {
+    /// Whether a running browser holds this kept profile.
+    fn held(&self) -> bool {
         match self {
             Self::Throwaway(_) => false,
-            Self::Persistent(directory) => ["SingletonLock", "lockfile"]
-                .iter()
-                .any(|name| std::fs::symlink_metadata(directory.join(name)).is_ok()),
+            Self::Persistent(directory) => profile_lock_held(directory),
         }
     }
+}
+
+/// Chromium marks a profile in use with a `SingletonLock` symbolic link and
+/// listens on `SingletonSocket` (a symbolic link to a socket in a temporary
+/// directory) while it runs; a second browser started on the profile connects
+/// there and hands its window over. A lock whose socket does not answer is
+/// left by a browser that crashed, and Chromium clears it on start. The
+/// process id and host the lock names are not consulted: the process id may
+/// have been reused, and a renamed host would strand the profile.
+#[cfg(unix)]
+fn profile_lock_held(directory: &Path) -> bool {
+    if std::fs::symlink_metadata(directory.join("SingletonLock")).is_err() {
+        return false;
+    }
+    let socket = directory.join("SingletonSocket");
+    // The link's target is short; the path through the profile directory may
+    // exceed the length a socket address allows.
+    let socket = std::fs::read_link(&socket).unwrap_or(socket);
+    socket_answers(&socket)
+}
+
+/// Whether something listens on the Unix socket at `path`. The connection is
+/// made without blocking: a browser that stops accepting connections lets the
+/// socket's backlog fill up, and Linux then makes a blocking connect wait for
+/// a free slot forever, while a non-blocking one reports the full backlog,
+/// which also means a browser holds the socket.
+#[cfg(unix)]
+fn socket_answers(path: &Path) -> bool {
+    use socket2::{Domain, SockAddr, Socket, Type};
+
+    let Ok(address) = SockAddr::unix(path) else {
+        return false;
+    };
+    let Ok(socket) = Socket::new(Domain::UNIX, Type::STREAM, None) else {
+        return false;
+    };
+    if socket.set_nonblocking(true).is_err() {
+        return false;
+    }
+    match socket.connect(&address) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::WouldBlock,
+    }
+}
+
+/// Chromium on Windows holds `lockfile` open with delete-on-close, so it
+/// exists only while a browser runs on the profile.
+#[cfg(not(unix))]
+fn profile_lock_held(directory: &Path) -> bool {
+    directory.join("lockfile").exists()
+}
+
+fn profile_in_use(directory: &Path) -> ApiError {
+    ApiError::Auth(format!(
+        "browser profile {} is in use by another browser window; close it and run `servicenow auth login` again",
+        directory.display()
+    ))
 }
 
 /// Firefox exposes WebDriver BiDi instead of CDP. Its BiDi server cannot read
@@ -710,11 +767,8 @@ impl NativeBrowser {
         if !matches!(self.profile, ProfileDir::Persistent(_)) {
             return error;
         }
-        if self.wait_for_exit(BROWSER_EXIT_TIMEOUT).await && self.profile.locked() {
-            return ApiError::Auth(format!(
-                "browser profile {} is in use by another browser window; close it and run `servicenow auth login` again",
-                self.profile.path().display()
-            ));
+        if self.wait_for_exit(BROWSER_EXIT_TIMEOUT).await && self.profile.held() {
+            return profile_in_use(self.profile.path());
         }
         error
     }
@@ -2442,48 +2496,218 @@ mod tests {
         assert!(!parent.path().join("kept").exists());
     }
 
-    /// Signs in with a stand-in browser that exits at once, as Chromium does
-    /// when another browser already holds its profile.
+    /// Signs in on the kept profile `profile` with a stand-in browser that
+    /// runs `script` and exits, as Chromium does when another browser already
+    /// holds its profile. Returns the error and whether the browser was
+    /// started.
     #[cfg(unix)]
-    async fn sign_in_with_a_browser_that_exits(profile: &Path) -> ApiError {
+    async fn sign_in_with_a_browser_that_exits(profile: &Path, script: &str) -> (ApiError, bool) {
         use std::os::unix::fs::PermissionsExt;
 
         let bin = tempfile::tempdir().unwrap();
         let browser = bin.path().join("chrome");
-        std::fs::write(&browser, "#!/bin/sh\nexit 0\n").unwrap();
+        let started = bin.path().join("started");
+        std::fs::write(
+            &browser,
+            format!(
+                "#!/bin/sh\ntouch '{}'\n\
+                 for a; do case $a in --user-data-dir=*) d=${{a#--user-data-dir=}};; esac; done\n\
+                 {script}\nexit 0\n",
+                started.display()
+            ),
+        )
+        .unwrap();
         std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut callback = |_| {};
         let mut progress = ProgressReporter {
             callback: &mut callback,
             reported: HashSet::new(),
         };
-        let profile = ProfileDir::persistent(profile).unwrap();
-        let Err(error) =
-            chromium_browser_cookie("https://x.test", &browser, profile, &mut progress).await
+        let Err(error) = native_browser_cookie_with_progress(
+            "https://x.test",
+            browser,
+            Some(profile.to_path_buf()),
+            &mut progress,
+        )
+        .await
         else {
             panic!("a browser that exits cannot complete a sign-in");
         };
-        error
+        assert!(
+            profile.is_dir(),
+            "a kept profile must survive a failed sign-in"
+        );
+        (error, started.exists())
+    }
+
+    /// A socket that answers, as a running browser's `SingletonSocket` does,
+    /// in a directory of its own under the temporary directory, where
+    /// Chromium also puts it.
+    #[cfg(unix)]
+    struct AnsweringSocket {
+        path: PathBuf,
+        _listener: std::os::unix::net::UnixListener,
+        _directory: tempfile::TempDir,
     }
 
     #[cfg(unix)]
+    fn answering_socket() -> AnsweringSocket {
+        let directory = tempfile::Builder::new().prefix("sock").tempdir().unwrap();
+        let path = directory.path().join("SingletonSocket");
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        AnsweringSocket {
+            path,
+            _listener: listener,
+            _directory: directory,
+        }
+    }
+
+    /// A kept profile a running browser holds: a `SingletonLock`, and a
+    /// `SingletonSocket` link to a socket that answers for as long as the
+    /// returned socket lives.
+    #[cfg(unix)]
+    fn kept_profile_held(parent: &Path) -> (PathBuf, AnsweringSocket) {
+        let directory = parent.join("kept");
+        private_directory(&directory);
+        let socket = answering_socket();
+        std::os::unix::fs::symlink(&socket.path, directory.join("SingletonSocket")).unwrap();
+        std::os::unix::fs::symlink("this-host-4242", directory.join("SingletonLock")).unwrap();
+        (directory, socket)
+    }
+
+    #[cfg(unix)]
+    fn local_hostname() -> String {
+        let mut buffer = [0u8; 256];
+        // SAFETY: the buffer is valid for its whole length.
+        assert_eq!(
+            unsafe { libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len()) },
+            0
+        );
+        let end = buffer.iter().position(|&byte| byte == 0).unwrap();
+        String::from_utf8(buffer[..end].to_vec()).unwrap()
+    }
+
+    /// A kept profile with a lock left by a browser that crashed: `lock` names
+    /// whatever process and host, and the socket does not answer.
+    #[cfg(unix)]
+    fn kept_profile_with_stale_lock(parent: &Path, lock: &str) -> PathBuf {
+        let directory = parent.join("kept");
+        private_directory(&directory);
+        std::os::unix::fs::symlink(lock, directory.join("SingletonLock")).unwrap();
+        std::os::unix::fs::symlink(
+            parent.join("gone/SingletonSocket"),
+            directory.join("SingletonSocket"),
+        )
+        .unwrap();
+        directory
+    }
+
+    fn is_profile_in_use(error: &ApiError) -> bool {
+        matches!(error, ApiError::Auth(message) if message.contains("is in use by another browser window"))
+    }
+
+    /// A browser started on a profile another browser holds hands the sign-in
+    /// page to that browser's window and exits, so the sign-in refuses such a
+    /// profile before starting one.
+    #[cfg(unix)]
     #[tokio::test]
-    async fn browser_exiting_on_a_kept_profile_in_use_says_so() {
+    async fn kept_profile_held_by_a_running_browser_is_refused_before_launch() {
+        let parent = tempfile::tempdir().unwrap();
+        let (directory, _socket) = kept_profile_held(parent.path());
+
+        let (error, started) = sign_in_with_a_browser_that_exits(&directory, "").await;
+
+        assert!(is_profile_in_use(&error), "{error:?}");
+        assert!(!started, "no browser is started on a profile in use");
+    }
+
+    /// A lock whose socket does not answer is left by a browser that crashed,
+    /// whatever process and host it names: the process id may since belong to
+    /// another program, and the host may have been renamed. Chromium clears
+    /// such a lock on start, so the sign-in goes ahead, and a browser that then
+    /// exits is not reported as a profile in use.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stale_lock_on_a_kept_profile_is_ignored() {
+        // A live process on this host: the test itself.
+        let this_process = format!("{}-{}", local_hostname(), std::process::id());
+        for lock in [this_process.as_str(), "renamed-host-4242"] {
+            let parent = tempfile::tempdir().unwrap();
+            let directory = kept_profile_with_stale_lock(parent.path(), lock);
+
+            let (error, started) = sign_in_with_a_browser_that_exits(&directory, "").await;
+
+            assert!(started, "a stale lock naming {lock} stopped the sign-in");
+            assert!(!is_profile_in_use(&error), "{lock}: {error:?}");
+        }
+    }
+
+    /// A browser that stops accepting connections on its socket lets the
+    /// socket's backlog fill up, and on Linux a blocking connect then waits for
+    /// a free slot forever. The check returns at once, and on Linux, which
+    /// reports the full backlog, counts the profile held.
+    #[cfg(unix)]
+    #[test]
+    fn kept_profile_whose_socket_backlog_is_full_is_checked_without_waiting() {
+        use socket2::{Domain, SockAddr, Socket, Type};
+
         let parent = tempfile::tempdir().unwrap();
         let directory = parent.path().join("kept");
         private_directory(&directory);
-        std::os::unix::fs::symlink("other-host-4242", directory.join("SingletonLock")).unwrap();
+        let sockets = tempfile::Builder::new().prefix("sock").tempdir().unwrap();
+        let path = sockets.path().join("SingletonSocket");
+        let address = SockAddr::unix(&path).unwrap();
+        let listener = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+        listener.bind(&address).unwrap();
+        listener.listen(1).unwrap();
+        let mut queued = Vec::new();
+        loop {
+            let socket = Socket::new(Domain::UNIX, Type::STREAM, None).unwrap();
+            socket.set_nonblocking(true).unwrap();
+            if socket.connect(&address).is_err() {
+                break;
+            }
+            queued.push(socket);
+            assert!(queued.len() < 100, "the backlog never filled");
+        }
+        std::os::unix::fs::symlink(&path, directory.join("SingletonSocket")).unwrap();
+        std::os::unix::fs::symlink("this-host-4242", directory.join("SingletonLock")).unwrap();
 
-        let error = sign_in_with_a_browser_that_exits(&directory).await;
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let checked = directory.clone();
+        std::thread::spawn(move || sender.send(profile_lock_held(&checked)));
+        let held = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the check waited for a slot in a full socket backlog");
 
-        assert!(
-            matches!(error, ApiError::Auth(ref message) if message.contains("is in use by another browser window")),
-            "{error:?}"
-        );
-        assert!(
-            directory.is_dir(),
-            "a kept profile must survive a failed sign-in"
-        );
+        if cfg!(target_os = "linux") {
+            assert!(held, "a full backlog is a browser holding the profile");
+        }
+        drop(listener);
+    }
+
+    /// Another browser can take the profile while ours starts: ours then hands
+    /// its window over and exits, and the sign-in says why.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn kept_profile_taken_while_the_browser_starts_is_reported_in_use() {
+        let parent = tempfile::tempdir().unwrap();
+        let directory = parent.path().join("kept");
+        private_directory(&directory);
+
+        let socket = answering_socket();
+
+        let (error, started) = sign_in_with_a_browser_that_exits(
+            &directory,
+            &format!(
+                "ln -s '{}' \"$d/SingletonSocket\"; ln -s this-host-4242 \"$d/SingletonLock\"",
+                socket.path.display()
+            ),
+        )
+        .await;
+
+        assert!(started);
+        assert!(is_profile_in_use(&error), "{error:?}");
     }
 
     /// A browser asked to close a kept profile is given time to finish saving
@@ -2548,8 +2772,9 @@ mod tests {
         let directory = parent.path().join("kept");
         private_directory(&directory);
 
-        let error = sign_in_with_a_browser_that_exits(&directory).await;
+        let (error, started) = sign_in_with_a_browser_that_exits(&directory, "").await;
 
+        assert!(started);
         assert!(!error.to_string().contains("in use"), "{error:?}");
     }
 

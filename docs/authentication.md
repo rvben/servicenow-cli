@@ -136,7 +136,8 @@ sharepoint-cli, can point at the same directory to share that session.
   `SERVICENOW_BROWSER`, and the matching variable of any tool sharing it):
   Chrome and Edge encrypt their cookies with different keys.
 - Only one browser can use a profile at a time. If the profile is open in
-  another window, sign-in stops and asks you to close it.
+  another window, sign-in stops before starting a browser and asks you to close
+  it. A lock left behind by a browser that crashed is ignored.
 - Supported with Chrome, Edge, and Chromium on Linux, macOS, and inside WSL. It
   is refused with Firefox, on Windows, and with the Windows bridge from WSL.
 

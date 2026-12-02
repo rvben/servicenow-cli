@@ -48,6 +48,7 @@ toml = "1.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+socket2 = "0.6"
 
 [dev-dependencies]
 assert_cmd = "2"
