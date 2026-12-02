@@ -1621,40 +1621,42 @@ async fn run_auth_login(
                     "browser sign-in cannot be read from stdin; remove --secret-stdin".into(),
                 ));
             }
-            if !no_browser {
-                output.message("\nOpening a private browser window for ServiceNow…");
-                output.message(
-                    "Complete your normal SSO sign-in there. This CLI never receives your identity-provider password.",
-                );
-            }
-            let spinner = if verbose {
+            if verbose {
                 output.message(
                     "Verbose browser diagnostics enabled; secrets, URLs, and page content are redacted.",
                 );
-                None
-            } else {
-                OnboardingSpinner::start(
-                    output,
-                    "Waiting for ServiceNow to complete the secure browser handoff",
-                )
-            };
-            let credential = if verbose {
-                let started = std::time::Instant::now();
-                servicenow_cli::browser::browser_login_with_progress(
-                    &instance,
-                    !no_browser,
-                    |progress| {
+            }
+            // The window is announced, and the spinner started, only when the
+            // browser is about to open: a sign-in refused beforehand (a kept
+            // profile in use, no browser found) must not claim to open one.
+            let started = std::time::Instant::now();
+            let mut spinner = None;
+            let credential = servicenow_cli::browser::browser_login_with_progress(
+                &instance,
+                !no_browser,
+                |progress| {
+                    if let Some(notice) = progress.notice() {
+                        output.message(&format!("\n{notice}"));
+                        output.message(
+                            "Complete your normal SSO sign-in there. This CLI never receives your identity-provider password.",
+                        );
+                        if !verbose {
+                            spinner = OnboardingSpinner::start(
+                                output,
+                                "Waiting for ServiceNow to complete the secure browser handoff",
+                            );
+                        }
+                    }
+                    if verbose {
                         eprintln!(
                             "[+{:>6.1}s] browser: {}",
                             started.elapsed().as_secs_f64(),
                             progress.message()
                         );
-                    },
-                )
-                .await
-            } else {
-                servicenow_cli::browser::browser_login(&instance, !no_browser).await
-            };
+                    }
+                },
+            )
+            .await;
             drop(spinner);
             credential?
         }

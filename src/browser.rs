@@ -49,6 +49,8 @@ pub enum BrowserProgress {
     PrivateBrowserOpened,
     StartingBrowserProfile,
     BrowserProfileOpened,
+    StartingKeptProfile,
+    KeptProfileOpened,
     WaitingForBrowserChannel,
     BrowserChannelReady,
     WaitingForServiceNowPage,
@@ -70,6 +72,8 @@ impl BrowserProgress {
             Self::PrivateBrowserOpened => "private browser opened".into(),
             Self::StartingBrowserProfile => "starting a throwaway browser profile".into(),
             Self::BrowserProfileOpened => "browser profile opened".into(),
+            Self::StartingKeptProfile => "starting a browser with the kept profile".into(),
+            Self::KeptProfileOpened => "browser with the kept profile opened".into(),
             Self::WaitingForBrowserChannel => "waiting for the browser sign-in channel".into(),
             Self::BrowserChannelReady => "browser sign-in channel is ready".into(),
             Self::WaitingForServiceNowPage => "waiting for an authenticated ServiceNow page".into(),
@@ -83,6 +87,25 @@ impl BrowserProgress {
                 format!("Table API validation returned HTTP {status}; continuing to wait")
             }
             Self::SessionValidated => "ServiceNow browser session validated".into(),
+        }
+    }
+
+    /// What to tell the person signing in as the browser window opens, for
+    /// the milestone that starts it; `None` for every other milestone. It is
+    /// reported only once the sign-in is about to launch the browser, so a
+    /// sign-in that fails beforehand never claims to open a window.
+    pub fn notice(self) -> Option<&'static str> {
+        match self {
+            Self::StartingPrivateBrowser => {
+                Some("Opening a private browser window for ServiceNow…")
+            }
+            Self::StartingBrowserProfile => {
+                Some("Opening a browser window with a throwaway profile for ServiceNow…")
+            }
+            Self::StartingKeptProfile => {
+                Some("Opening a browser window with your kept profile for ServiceNow…")
+            }
+            _ => None,
         }
     }
 }
@@ -100,16 +123,8 @@ impl ProgressReporter<'_> {
     }
 }
 
-/// Sign in through an isolated browser profile and retain only cookies scoped
-/// to the requested ServiceNow instance.
-pub async fn browser_login(
-    instance: &str,
-    open_browser: bool,
-) -> Result<StoredCredential, ApiError> {
-    browser_login_with_progress(instance, open_browser, |_| {}).await
-}
-
-/// Sign in through a browser and report allowlisted, secret-free progress.
+/// Sign in through a browser profile, retain only cookies scoped to the
+/// requested ServiceNow instance, and report allowlisted, secret-free progress.
 pub async fn browser_login_with_progress(
     instance: &str,
     open_browser: bool,
@@ -188,7 +203,17 @@ async fn chromium_browser_cookie(
     profile: ProfileDir,
     progress: &mut ProgressReporter<'_>,
 ) -> Result<BrowserSession, ApiError> {
-    progress.report(BrowserProgress::StartingPrivateBrowser);
+    let kept = matches!(profile, ProfileDir::Persistent(_));
+    progress.report(if kept {
+        BrowserProgress::StartingKeptProfile
+    } else {
+        BrowserProgress::StartingPrivateBrowser
+    });
+    let opened = if kept {
+        BrowserProgress::KeptProfileOpened
+    } else {
+        BrowserProgress::PrivateBrowserOpened
+    };
 
     #[cfg(unix)]
     let session = {
@@ -204,7 +229,7 @@ async fn chromium_browser_cookie(
                 site_url,
             ),
         )?;
-        progress.report(BrowserProgress::PrivateBrowserOpened);
+        progress.report(opened);
         let mut process = NativeBrowser { child, profile };
         progress.report(BrowserProgress::WaitingForBrowserChannel);
         progress.report(BrowserProgress::BrowserChannelReady);
@@ -228,7 +253,7 @@ async fn chromium_browser_cookie(
                 site_url,
             ),
         )?;
-        progress.report(BrowserProgress::PrivateBrowserOpened);
+        progress.report(opened);
         let mut process = NativeBrowser { child, profile };
         progress.report(BrowserProgress::WaitingForBrowserChannel);
         let session = match wait_for_debugger(&mut process, previous_port.as_deref()).await {

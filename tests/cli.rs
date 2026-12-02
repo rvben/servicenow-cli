@@ -4589,3 +4589,106 @@ async fn catalog_order_checkout_with_an_unreadable_add_answer_stops_without_subm
     assert!(message.contains("could not be read"), "{message}");
     assert!(message.contains("nothing was ordered"), "{message}");
 }
+
+/// A stand-in browser that records it was started and exits at once, so a
+/// browser sign-in fails right after the window would have opened.
+#[cfg(unix)]
+fn exiting_browser(directory: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let browser = directory.join("chrome");
+    let started = directory.join("started");
+    std::fs::write(
+        &browser,
+        format!("#!/bin/sh\ntouch '{}'\nexit 0\n", started.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&browser, std::fs::Permissions::from_mode(0o755)).unwrap();
+    (browser, started)
+}
+
+#[cfg(unix)]
+fn browser_login(config_home: &TempDir, browser: &std::path::Path) -> Command {
+    let mut command = command(config_home);
+    command
+        .env("SERVICENOW_BROWSER", browser)
+        .env_remove("SERVICENOW_BROWSER_PROFILE")
+        .args([
+            "auth",
+            "login",
+            "--instance",
+            "https://example.invalid",
+            "--method",
+            "browser",
+            "--profile",
+            "probe",
+        ]);
+    command
+}
+
+#[cfg(unix)]
+fn private_dir(path: &std::path::Path) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir(path).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    path.to_path_buf()
+}
+
+/// A sign-in refused before the browser starts, here because a running
+/// browser holds the kept profile, does not first announce a window.
+#[cfg(unix)]
+#[test]
+fn browser_login_refused_before_launch_announces_no_window() {
+    let config_home = TempDir::new().unwrap();
+    let (browser, started) = exiting_browser(config_home.path());
+    let profile = private_dir(&config_home.path().join("kept"));
+    let sockets = tempfile::Builder::new().prefix("sock").tempdir().unwrap();
+    let socket = sockets.path().join("SingletonSocket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::os::unix::fs::symlink(&socket, profile.join("SingletonSocket")).unwrap();
+    std::os::unix::fs::symlink("somehost-4242", profile.join("SingletonLock")).unwrap();
+
+    browser_login(&config_home, &browser)
+        .env("SERVICENOW_BROWSER_PROFILE", &profile)
+        .assert()
+        .code(3)
+        .stderr(
+            predicate::str::contains("is in use by another browser window")
+                .and(predicate::str::contains("Opening").not())
+                .and(predicate::str::contains("Complete your normal SSO sign-in").not()),
+        );
+    assert!(
+        !started.exists(),
+        "no browser is started on a profile in use"
+    );
+}
+
+/// A kept profile opens a normal window, because a private one never keeps
+/// its cookies; the announcement says which window opens.
+#[cfg(unix)]
+#[test]
+fn browser_login_announces_the_window_it_opens() {
+    let config_home = TempDir::new().unwrap();
+    let (browser, started) = exiting_browser(config_home.path());
+
+    browser_login(&config_home, &browser)
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains(
+            "Opening a private browser window for ServiceNow",
+        ));
+    assert!(started.exists());
+
+    std::fs::remove_file(&started).unwrap();
+    let profile = config_home.path().join("kept");
+    browser_login(&config_home, &browser)
+        .env("SERVICENOW_BROWSER_PROFILE", &profile)
+        .assert()
+        .failure()
+        .stderr(
+            predicate::str::contains(
+                "Opening a browser window with your kept profile for ServiceNow",
+            )
+            .and(predicate::str::contains("private browser window").not()),
+        );
+    assert!(started.exists());
+}
