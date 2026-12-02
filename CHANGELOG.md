@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [0.6.6](https://github.com/rvben/servicenow-cli/compare/v0.6.5...v0.6.6) - 2026-12-02
+
+### Fixed
+
+- **auth**: announce the browser window only when it opens ([b644a20](https://github.com/rvben/servicenow-cli/commit/b644a20c536c41f12405cd4c844aa0354094ebad))
+
 ## [0.6.5](https://github.com/rvben/servicenow-cli/compare/v0.6.4...v0.6.5) - 2026-12-02
 
 ### Added
