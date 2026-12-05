@@ -1,16 +1,16 @@
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use oauth2::basic::BasicClient;
+use oauth2::basic::{BasicClient, BasicErrorResponse, BasicErrorResponseType};
 use oauth2::{
     AuthUrl, AuthorizationCode, ClientId, ClientSecret, CsrfToken, PkceCodeChallenge, RedirectUrl,
-    RefreshToken, Scope, TokenResponse, TokenUrl,
+    RefreshToken, RequestTokenError, Scope, TokenResponse, TokenUrl,
 };
 use reqwest::header::LOCATION;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
 use crate::api::{ApiError, normalize_instance};
-use crate::config::{AuthType, Config, update_stored_credential};
+use crate::config::{AuthType, Config};
 use crate::credentials::StoredCredential;
 
 const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
@@ -199,13 +199,212 @@ pub async fn oauth_login(
         .set_pkce_verifier(verifier)
         .request_async(&http)
         .await
-        .map_err(|error| ApiError::Auth(format!("OAuth token exchange failed: {error}")))?;
+        .map_err(code_exchange_error)?;
     Ok(StoredCredential::OAuth {
         access_token: token.access_token().secret().into(),
         refresh_token: token.refresh_token().map(|value| value.secret().into()),
         expires_at: token.expires_in().map(expires_at),
         client_secret,
     })
+}
+
+/// Exchanges a refresh token for a new bundle. The old refresh token is kept
+/// when the server sends none.
+async fn exchange_refresh(
+    site_url: &str,
+    client_id: &str,
+    redirect_uri: &str,
+    session: &StoredCredential,
+) -> Result<StoredCredential, ApiError> {
+    let StoredCredential::OAuth {
+        refresh_token,
+        client_secret,
+        ..
+    } = session
+    else {
+        return Err(ApiError::Auth(
+            "the stored sign-in is not an OAuth sign-in; sign in again".into(),
+        ));
+    };
+    let Some(refresh_token) = refresh_token.clone() else {
+        return Err(ApiError::Auth(
+            "OAuth token expired and no refresh token is available; sign in again".into(),
+        ));
+    };
+    let client = oauth_client(site_url, client_id, client_secret.as_deref(), redirect_uri)?;
+    let http = oauth2::reqwest::ClientBuilder::new()
+        .redirect(oauth2::reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(30))
+        .build()
+        .map_err(|error| ApiError::Other(format!("failed to build OAuth client: {error}")))?;
+    let token = client
+        .exchange_refresh_token(&RefreshToken::new(refresh_token.clone()))
+        .request_async(&http)
+        .await
+        .map_err(exchange_error)?;
+    Ok(StoredCredential::OAuth {
+        access_token: token.access_token().secret().to_string(),
+        refresh_token: token
+            .refresh_token()
+            .map(|value| value.secret().to_string())
+            .or(Some(refresh_token)),
+        expires_at: token.expires_in().map(expires_at),
+        client_secret: client_secret.clone(),
+    })
+}
+
+/// Whether a failed token exchange is worth repeating. An OAuth error answer
+/// is a refusal (a revoked grant, an unknown client) except
+/// `temporarily_unavailable` and a `server_error` without `access_denied`;
+/// ServiceNow answers an expired or revoked refresh token with `server_error`
+/// and the description `access_denied`. A failed request and an unreadable
+/// answer are worth a retry.
+fn exchange_retryable<RE: std::error::Error + 'static>(
+    error: &RequestTokenError<RE, BasicErrorResponse>,
+) -> bool {
+    match error {
+        RequestTokenError::ServerResponse(response) => match response.error() {
+            BasicErrorResponseType::Extension(code) if code == "temporarily_unavailable" => true,
+            BasicErrorResponseType::Extension(code) if code == "server_error" => {
+                response.error_description().map(String::as_str) != Some("access_denied")
+            }
+            _ => false,
+        },
+        RequestTokenError::Request(_)
+        | RequestTokenError::Parse(..)
+        | RequestTokenError::Other(_) => true,
+    }
+}
+
+fn exchange_text<RE: std::error::Error + 'static>(
+    error: &RequestTokenError<RE, BasicErrorResponse>,
+) -> String {
+    match std::error::Error::source(error) {
+        Some(source) => format!("{error}: {source}"),
+        None => error.to_string(),
+    }
+}
+
+/// Maps a failed refresh exchange.
+fn exchange_error<RE: std::error::Error + 'static>(
+    error: RequestTokenError<RE, BasicErrorResponse>,
+) -> ApiError {
+    let text = exchange_text(&error);
+    if exchange_retryable(&error) {
+        ApiError::Other(format!("OAuth refresh failed: {text}; retry"))
+    } else {
+        ApiError::Auth(format!(
+            "the server rejected the saved sign-in ({text}); sign in again"
+        ))
+    }
+}
+
+/// Maps a failed authorization-code exchange during `auth login`.
+fn code_exchange_error<RE: std::error::Error + 'static>(
+    error: RequestTokenError<RE, BasicErrorResponse>,
+) -> ApiError {
+    let text = exchange_text(&error);
+    if exchange_retryable(&error) {
+        ApiError::Other(format!(
+            "OAuth token exchange failed: {text}; retry the sign-in"
+        ))
+    } else {
+        ApiError::Auth(format!("the server refused the OAuth sign-in ({text})"))
+    }
+}
+
+fn fresh(bytes: &[u8]) -> bool {
+    matches!(
+        serde_json::from_slice::<StoredCredential>(bytes),
+        Ok(StoredCredential::OAuth { expires_at, .. })
+            if expires_at.is_none_or(|expiry| expiry > epoch_seconds().saturating_add(60))
+    )
+}
+
+fn adopt(config: &mut Config, credential: StoredCredential) -> Result<(), ApiError> {
+    let StoredCredential::OAuth {
+        access_token,
+        refresh_token,
+        expires_at,
+        client_secret,
+    } = credential
+    else {
+        return Err(ApiError::Other(
+            "the refreshed sign-in is not an OAuth sign-in".into(),
+        ));
+    };
+    config.secret = access_token;
+    config.oauth = Some(crate::config::OAuthSession {
+        refresh_token,
+        expires_at,
+        client_secret,
+    });
+    Ok(())
+}
+
+/// Maps a failed store refresh of `profile`'s sign-in to the CLI's error.
+fn refresh_error(profile: &str, error: dpapi_store::RefreshError<ApiError>) -> ApiError {
+    match error {
+        dpapi_store::RefreshError::NotSignedIn => crate::dpapi::not_signed_in(profile),
+        dpapi_store::RefreshError::Store(error) => crate::dpapi::store_error(&error),
+        dpapi_store::RefreshError::Exchange(error) => error,
+        other => ApiError::Other(other.to_string()),
+    }
+}
+
+/// Refreshes an enrolled OAuth sign-in through the DPAPI store, which takes
+/// the entry lock, re-reads, and runs the token request at most once across
+/// processes.
+async fn refresh_dpapi(
+    config: &mut Config,
+    binding: dpapi_store::Binding,
+) -> Result<bool, ApiError> {
+    let oauth =
+        binding.fields().oauth.clone().ok_or_else(|| {
+            ApiError::Other("the enrolled sign-in is not an OAuth sign-in".into())
+        })?;
+    let redirect_uri = config
+        .redirect_uri
+        .clone()
+        .unwrap_or_else(|| "http://127.0.0.1:8484/callback".into());
+    let profile = config.profile.clone();
+    let handle = tokio::runtime::Handle::current();
+    let outcome = tokio::task::spawn_blocking(move || {
+        let store = crate::dpapi::open_store()?;
+        store
+            .refresh(
+                &binding,
+                &dpapi_store::RefreshPolicy::default(),
+                fresh,
+                |bytes| {
+                    let current: StoredCredential =
+                        serde_json::from_slice(bytes).map_err(|_| {
+                            ApiError::Auth(
+                                "the stored sign-in cannot be read; sign in again".into(),
+                            )
+                        })?;
+                    let next = handle.block_on(exchange_refresh(
+                        &oauth.authority,
+                        &oauth.client_id,
+                        &redirect_uri,
+                        &current,
+                    ))?;
+                    let bytes = serde_json::to_vec(&next).map_err(|error| {
+                        ApiError::Other(format!("failed to encode credential: {error}"))
+                    })?;
+                    crate::dpapi::check_size("oauth", &bytes)?;
+                    Ok(bytes)
+                },
+            )
+            .map_err(|error| refresh_error(&profile, error))
+    })
+    .await
+    .map_err(|error| ApiError::Other(format!("the refresh task failed: {error}")))??;
+    let refreshed = outcome.refreshed;
+    let credential: StoredCredential = serde_json::from_slice(&outcome.secret)
+        .map_err(|_| ApiError::Other("the refreshed sign-in cannot be read".into()))?;
+    adopt(config, credential)?;
+    Ok(refreshed)
 }
 
 pub async fn refresh_if_needed(config: &mut Config) -> Result<bool, ApiError> {
@@ -215,62 +414,30 @@ pub async fn refresh_if_needed(config: &mut Config) -> Result<bool, ApiError> {
     let Some(session) = config.oauth.clone() else {
         return Ok(false);
     };
-    if session
-        .expires_at
-        .is_none_or(|expiry| expiry > epoch_seconds().saturating_add(60))
-    {
+    if !access_token_expiring(session.expires_at) {
         return Ok(false);
     }
-    let Some(refresh_token) = session.refresh_token else {
-        return Err(ApiError::Auth(
-            "OAuth token expired and no refresh token is available; run `servicenow auth login`"
-                .into(),
-        ));
-    };
-    let client_id = config.client_id.as_deref().ok_or_else(|| {
+    if let Some((binding, _)) = config.dpapi_entry() {
+        let binding = binding.clone();
+        return refresh_dpapi(config, binding).await;
+    }
+    let client_id = config.client_id.clone().ok_or_else(|| {
         ApiError::InvalidInput("OAuth profile is missing client_id; log in again".into())
     })?;
     let redirect_uri = config
         .redirect_uri
-        .as_deref()
-        .unwrap_or("http://127.0.0.1:8484/callback");
+        .clone()
+        .unwrap_or_else(|| "http://127.0.0.1:8484/callback".into());
     let site_url = normalize_instance(&config.instance)?;
-    let client = oauth_client(
-        &site_url,
-        client_id,
-        session.client_secret.as_deref(),
-        redirect_uri,
-    )?;
-    let http = oauth2::reqwest::ClientBuilder::new()
-        .redirect(oauth2::reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|error| ApiError::Other(format!("failed to build OAuth client: {error}")))?;
-    let token = client
-        .exchange_refresh_token(&RefreshToken::new(refresh_token.clone()))
-        .request_async(&http)
-        .await
-        .map_err(|error| ApiError::Auth(format!("OAuth refresh failed: {error}")))?;
-    let access_token = token.access_token().secret().to_string();
-    let new_refresh = token
-        .refresh_token()
-        .map(|value| value.secret().to_string())
-        .or(Some(refresh_token));
-    let new_expiry = token.expires_in().map(expires_at);
-    update_stored_credential(
-        &config.profile,
-        StoredCredential::OAuth {
-            access_token: access_token.clone(),
-            refresh_token: new_refresh.clone(),
-            expires_at: new_expiry,
-            client_secret: session.client_secret.clone(),
-        },
-    )?;
-    config.secret = access_token;
-    config.oauth = Some(crate::config::OAuthSession {
-        refresh_token: new_refresh,
-        expires_at: new_expiry,
+    let current = StoredCredential::OAuth {
+        access_token: config.secret.clone(),
+        refresh_token: session.refresh_token,
+        expires_at: session.expires_at,
         client_secret: session.client_secret,
-    });
+    };
+    let next = exchange_refresh(&site_url, &client_id, &redirect_uri, &current).await?;
+    config.write_back_local(&next)?;
+    adopt(config, next)?;
     Ok(true)
 }
 
@@ -371,6 +538,12 @@ fn expires_at(duration: Duration) -> u64 {
     epoch_seconds().saturating_add(duration.as_secs())
 }
 
+/// Whether an OAuth access token expiring at `expires_at` is due for a
+/// refresh: it expires within the next minute. No expiry means no refresh.
+pub fn access_token_expiring(expires_at: Option<u64>) -> bool {
+    expires_at.is_some_and(|expiry| expiry <= epoch_seconds().saturating_add(60))
+}
+
 fn epoch_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -381,8 +554,59 @@ fn epoch_seconds() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn server_answer(
+        code: &str,
+        description: Option<&str>,
+    ) -> RequestTokenError<std::io::Error, BasicErrorResponse> {
+        let code = serde_json::from_value::<BasicErrorResponseType>(serde_json::json!(code))
+            .expect("an OAuth error code");
+        RequestTokenError::ServerResponse(BasicErrorResponse::new(
+            code,
+            description.map(str::to_string),
+            None,
+        ))
+    }
+
+    #[test]
+    fn an_oauth_refusal_is_auth_and_an_outage_or_failed_request_is_retryable() {
+        let cases = [
+            (server_answer("invalid_grant", None), false),
+            (server_answer("invalid_client", None), false),
+            (server_answer("unauthorized_client", None), false),
+            (server_answer("server_error", Some("access_denied")), false),
+            (server_answer("server_error", None), true),
+            (server_answer("server_error", Some("database down")), true),
+            (server_answer("temporarily_unavailable", None), true),
+            (
+                RequestTokenError::Request(std::io::Error::other("connection reset")),
+                true,
+            ),
+        ];
+        for (error, retryable) in cases {
+            let shown = error.to_string();
+            assert_eq!(exchange_retryable(&error), retryable, "{shown}");
+            let login = code_exchange_error(error);
+            assert_eq!(
+                matches!(login, ApiError::Auth(_)),
+                !retryable,
+                "{shown}: {login}"
+            );
+            assert_eq!(login.to_string().contains("retry"), retryable, "{login}");
+        }
+    }
     use wiremock::matchers::{method, path, query_param};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn a_refresh_of_an_absent_entry_names_the_profile_and_the_login_command() {
+        let error = refresh_error("work", dpapi_store::RefreshError::NotSignedIn);
+        assert!(matches!(error, ApiError::InvalidInput(_)), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            crate::dpapi::not_signed_in("work").to_string()
+        );
+    }
 
     #[tokio::test]
     async fn detects_microsoft_entra_redirect_without_following_it() {

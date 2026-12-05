@@ -477,7 +477,7 @@ async fn successful_commands_persist_rotated_browser_cookies() {
 [profiles.work]
 instance = "{}"
 auth_type = "browser"
-credential_store = "file"
+credential_store = "plaintext"
 
 [profiles.work.credential]
 kind = "browser"
@@ -524,7 +524,7 @@ async fn rejected_commands_do_not_persist_response_cookies() {
 [profiles.work]
 instance = "{}"
 auth_type = "browser"
-credential_store = "file"
+credential_store = "plaintext"
 
 [profiles.work.credential]
 kind = "browser"
@@ -656,7 +656,7 @@ async fn init_can_fall_back_to_the_protected_config_file() {
 
     let config_path = config_home.path().join("servicenow/config.toml");
     let config = std::fs::read_to_string(&config_path).unwrap();
-    assert!(config.contains("credential_store = \"file\""));
+    assert!(config.contains("credential_store = \"plaintext\""));
     assert!(config.contains("password = \"secret\""));
     #[cfg(unix)]
     {
@@ -862,7 +862,7 @@ async fn unauthorized_responses_remain_credential_problems() {
     );
     assert_eq!(
         error["remediation"],
-        "run `servicenow auth login` to refresh your credentials"
+        "run `servicenow auth login --profile default` to sign in again"
     );
 }
 
@@ -1029,6 +1029,31 @@ fn auth_status_and_doctor_schema_mark_network_access_as_conditional() {
         assert!(output.status.success());
         let schema: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(schema["behavior"]["networkAccess"], "conditional");
+    }
+}
+
+#[test]
+fn credential_store_commands_describe_their_side_effects_in_the_schema() {
+    let config_home = TempDir::new().unwrap();
+    for (path, side_effect, network, mutation) in [
+        ("auth verify", "none", "conditional", false),
+        ("auth migrate", "local", "none", true),
+        ("auth forget-plaintext", "local", "none", true),
+    ] {
+        let output = command(&config_home)
+            .args(["schema", "--command", path])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{path}");
+        let schema: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let behavior = &schema["behavior"];
+        assert_eq!(behavior["sideEffect"], side_effect, "{path}: {behavior}");
+        assert_eq!(behavior["networkAccess"], network, "{path}: {behavior}");
+        assert_eq!(behavior["mutation"], mutation, "{path}: {behavior}");
+        assert_eq!(
+            behavior["requiresConfirmation"], false,
+            "{path}: {behavior}"
+        );
     }
 }
 
@@ -4621,6 +4646,8 @@ fn browser_login(config_home: &TempDir, browser: &std::path::Path) -> Command {
             "browser",
             "--profile",
             "probe",
+            "--credential-store",
+            "plaintext",
         ]);
     command
 }

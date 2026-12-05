@@ -1,12 +1,14 @@
 use std::collections::BTreeMap;
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::str::FromStr;
 
+use dpapi_store::{Binding, Commit, Version};
 use serde::{Deserialize, Serialize};
 
 use crate::api::ApiError;
 use crate::credentials::{self, StoredCredential};
+use crate::enrollment::{RecordState, Records, origin_of, records_path};
+use crate::files::{ConfigLock, SharedLock, persist, shared_lock};
 
 /// An environment variable users can set, as `servicenow schema` lists it.
 pub struct EnvVar {
@@ -73,6 +75,10 @@ pub const ENVIRONMENT: &[EnvVar] = &[
         name: "SERVICENOW_CACHE_DIR",
         description: "Override the metadata cache root.",
     },
+    EnvVar {
+        name: crate::dpapi::POWERSHELL_ENV,
+        description: "Absolute path of the Windows PowerShell the WSL bridge runs, overriding the default.",
+    },
 ];
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
@@ -135,21 +141,255 @@ pub struct ProfileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential: Option<StoredCredential>,
 
-    // Read legacy 0.1 files, but never write secrets back to disk.
-    #[serde(default, skip_serializing)]
-    password: Option<String>,
-    #[serde(default, skip_serializing)]
-    token: Option<String>,
+    // Legacy 0.1 fields. They are read, and written back unchanged so that
+    // rewriting the file never deletes a credential the user has not migrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) token: Option<String>,
+}
+
+impl ProfileConfig {
+    /// The section with its identity fields (instance, auth type, username,
+    /// client id) read as `Config::load` reads them: trimmed, and blank as
+    /// absent. Records and checks built from a section use this, so they
+    /// match what every command later compares them with.
+    pub(crate) fn trimmed(&self) -> ProfileConfig {
+        let mut section = self.clone();
+        section.instance = normalize(section.instance);
+        section.auth_type = normalize(section.auth_type);
+        section.username = normalize(section.username);
+        section.client_id = normalize(section.client_id);
+        section
+    }
+
+    /// Whether no field is set. The top-level `[default]` section always
+    /// parses, so this is what tells an absent default profile from one that
+    /// holds settings or a secret without an instance (which
+    /// `SERVICENOW_INSTANCE` or `--instance` then supplies).
+    pub(crate) fn is_blank(&self) -> bool {
+        let ProfileConfig {
+            instance,
+            username,
+            auth_type,
+            read_only,
+            credential_store,
+            client_id,
+            oauth_scope,
+            redirect_uri,
+            credential,
+            password,
+            token,
+        } = self;
+        instance.is_none()
+            && username.is_none()
+            && auth_type.is_none()
+            && read_only.is_none()
+            && credential_store.is_none()
+            && client_id.is_none()
+            && oauth_scope.is_none()
+            && redirect_uri.is_none()
+            && credential.is_none()
+            && password.is_none()
+            && token.is_none()
+    }
+
+    /// Whether the section keeps a credential in plaintext.
+    pub(crate) fn holds_plaintext(&self) -> bool {
+        self.credential.is_some() || self.password.is_some() || self.token.is_some()
+    }
+
+    /// Drops the inline credential and the legacy fields.
+    pub(crate) fn clear_plaintext(&mut self) {
+        self.credential = None;
+        self.password = None;
+        self.token = None;
+    }
+
+    /// Drops the inline credential and the legacy field `auth_type` reads:
+    /// the plaintext a check against the stored credential covers. Returns
+    /// whether that removed anything, and the names of the legacy fields
+    /// another sign-in method reads, which stay.
+    pub(crate) fn clear_superseded(&mut self, auth_type: AuthType) -> (bool, Vec<&'static str>) {
+        let legacy = match auth_type {
+            AuthType::Basic => self.password.take(),
+            AuthType::Bearer | AuthType::OAuth => self.token.take(),
+            AuthType::Browser => None,
+        };
+        let removed = self.credential.take().is_some() || legacy.is_some();
+        let kept = [("password", &self.password), ("token", &self.token)]
+            .into_iter()
+            .filter(|(_, value)| value.is_some())
+            .map(|(name, _)| name)
+            .collect();
+        (removed, kept)
+    }
+
+    /// The legacy inline secret for `auth_type`, if any.
+    pub(crate) fn legacy_secret(&self, auth_type: AuthType) -> Option<String> {
+        match auth_type {
+            AuthType::Basic => normalize(self.password.clone()),
+            AuthType::Browser => None,
+            AuthType::Bearer | AuthType::OAuth => normalize(self.token.clone()),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-struct RawConfig {
+pub(crate) struct RawConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
-    active_profile: Option<String>,
+    pub(crate) active_profile: Option<String>,
     #[serde(default)]
-    default: ProfileConfig,
+    pub(crate) default: ProfileConfig,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    profiles: BTreeMap<String, ProfileConfig>,
+    pub(crate) profiles: BTreeMap<String, ProfileConfig>,
+}
+
+impl RawConfig {
+    /// The section of `name`, if the file has one. `[default]` counts when
+    /// any field is set, with or without an instance: it can hold a secret
+    /// either way.
+    pub(crate) fn section(&self, name: &str) -> Option<&ProfileConfig> {
+        if name == "default" {
+            (!self.default.is_blank()).then_some(&self.default)
+        } else {
+            self.profiles.get(name)
+        }
+    }
+
+    pub(crate) fn set_section(&mut self, name: &str, profile: ProfileConfig) {
+        if name == "default" {
+            self.default = profile;
+        } else {
+            self.profiles.insert(name.into(), profile);
+        }
+    }
+
+    /// Removes the section of `name`; true if there was one.
+    pub(crate) fn remove_section(&mut self, name: &str) -> bool {
+        let removed = if name == "default" {
+            let existed = !self.default.is_blank();
+            self.default = ProfileConfig::default();
+            existed
+        } else {
+            self.profiles.remove(name).is_some()
+        };
+        if removed && self.active_profile.as_deref() == Some(name) {
+            self.active_profile = None;
+        }
+        removed
+    }
+}
+
+/// Both files a profile's credential source is decided from, read together.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Pair {
+    pub(crate) file: RawConfig,
+    pub(crate) records: Records,
+}
+
+fn read_pair() -> Result<Pair, ApiError> {
+    let file = load_file()?;
+    crate::hooks::pause("between-reads")?;
+    let records = Records::load()?;
+    Ok(Pair { file, records })
+}
+
+/// Reads `config.toml` and `enrollment.toml` under the shared config lock, so
+/// a concurrent change is seen entirely or not at all.
+pub(crate) fn load_pair() -> Result<Pair, ApiError> {
+    let _lock: SharedLock = shared_lock()?;
+    read_pair()
+}
+
+/// The same read for a caller that already holds the exclusive lock.
+pub(crate) fn load_pair_locked(_lock: &ConfigLock) -> Result<Pair, ApiError> {
+    read_pair()
+}
+
+/// A credential as written, compared to decide whether a write-back is stale.
+/// It prints no content.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Fingerprint(String);
+
+impl Fingerprint {
+    pub(crate) fn of(credential: &StoredCredential) -> Self {
+        Self(serde_json::to_string(credential).unwrap_or_default())
+    }
+}
+
+impl std::fmt::Debug for Fingerprint {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Fingerprint(..)")
+    }
+}
+
+/// What a command loaded, so a write-back can tell the profile changed.
+#[derive(Clone, Debug, Default)]
+struct Loaded {
+    marker: Option<String>,
+    origin: Option<dpapi_store::Origin>,
+    username: Option<String>,
+    auth_type: Option<String>,
+    client_id: Option<String>,
+    credential: Option<Fingerprint>,
+}
+
+impl Loaded {
+    fn of(section: &ProfileConfig, credential: Option<&StoredCredential>) -> Self {
+        Self {
+            marker: section.credential_store.clone(),
+            origin: section
+                .instance
+                .as_deref()
+                .and_then(|instance| origin_of(instance).ok()),
+            username: section.username.clone(),
+            auth_type: section.auth_type.clone(),
+            client_id: section.client_id.clone(),
+            credential: credential.map(Fingerprint::of),
+        }
+    }
+
+    fn matches(&self, section: &ProfileConfig, credential: Option<&StoredCredential>) -> bool {
+        let now = Self::of(section, credential);
+        self.marker == now.marker
+            && self.origin == now.origin
+            && self.username == now.username
+            && self.auth_type == now.auth_type
+            && self.client_id == now.client_id
+            && self.credential == now.credential
+    }
+}
+
+/// Where the credential a command authenticates with came from.
+#[derive(Clone, Debug)]
+enum Source {
+    None,
+    Environment,
+    Legacy,
+    Keyring,
+    Plaintext,
+    Dpapi {
+        binding: Box<Binding>,
+        version: Version,
+    },
+}
+
+/// Whether a load reads the credential, and whether it may migrate one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LoadMode {
+    /// Reads the credential and migrates legacy plaintext where a DPAPI store applies.
+    Credentials,
+    /// Reads the credential without migrating.
+    CredentialsOnly,
+    /// Reads no credential from any store.
+    Metadata,
+    /// Reads the credential from the environment, the config file and the
+    /// OS keychain, never from the DPAPI store: for an enrolled profile the
+    /// enrollment record, checked against this distro and user and the
+    /// effective values, stands for the entry. A profile with no credential
+    /// fails as it does in the credential modes.
+    Offline,
 }
 
 #[derive(Clone, Debug)]
@@ -173,6 +413,8 @@ pub struct Config {
     pub oauth: Option<OAuthSession>,
     pub browser_user_token: Option<String>,
     credential_store: String,
+    source: Source,
+    loaded: Loaded,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -195,6 +437,7 @@ pub struct ProfileDefaults {
     pub client_id: Option<String>,
     pub oauth_scope: Option<String>,
     pub redirect_uri: Option<String>,
+    pub credential_store: Option<String>,
 }
 
 impl Config {
@@ -203,22 +446,32 @@ impl Config {
         username_arg: Option<String>,
         profile_arg: Option<String>,
     ) -> Result<Self, ApiError> {
-        let file = load_file()?;
+        Self::load_with(
+            LoadMode::Credentials,
+            instance_arg,
+            username_arg,
+            profile_arg,
+        )
+    }
+
+    pub fn load_with(
+        mode: LoadMode,
+        instance_arg: Option<String>,
+        username_arg: Option<String>,
+        profile_arg: Option<String>,
+    ) -> Result<Self, ApiError> {
+        let mut pair = load_pair()?;
         let requested_profile = normalize(profile_arg)
             .or_else(|| env("SERVICENOW_PROFILE"))
-            .or_else(|| normalize(file.active_profile.clone()));
+            .or_else(|| normalize(pair.file.active_profile.clone()));
         let profile_name = requested_profile.unwrap_or_else(|| "default".into());
         validate_profile_name(&profile_name)?;
-        let file_profile = profile_from(&file, &profile_name)?.clone();
+        let mut file_profile = profile_from(&pair.file, &profile_name)?.clone();
 
         let instance = normalize(instance_arg)
             .or_else(|| env("SERVICENOW_INSTANCE"))
             .or_else(|| normalize(file_profile.instance.clone()))
-            .ok_or_else(|| {
-                ApiError::InvalidInput(
-                    "No ServiceNow instance configured. Run `servicenow init`.".into(),
-                )
-            })?;
+            .ok_or_else(|| ApiError::InvalidInput("No ServiceNow instance configured.".into()))?;
         let auth_type = env("SERVICENOW_AUTH_TYPE")
             .or_else(|| normalize(file_profile.auth_type.clone()))
             .map(|value| value.parse())
@@ -234,53 +487,140 @@ impl Config {
             AuthType::Bearer | AuthType::OAuth => env("SERVICENOW_TOKEN"),
         };
         let uses_env_secret = env_secret.is_some();
-        let legacy_secret = match auth_type {
-            AuthType::Basic => normalize(file_profile.password.clone()),
-            AuthType::Browser => None,
-            AuthType::Bearer | AuthType::OAuth => normalize(file_profile.token.clone()),
-        };
-        let credential_store = if env_secret.is_some() {
-            "environment"
-        } else if legacy_secret.is_some() {
-            "legacy-config"
+
+        if mode == LoadMode::Credentials
+            && env_secret.is_none()
+            && matches!(pair.records.state(&profile_name), RecordState::Absent)
+            && crate::dpapi::is_dpapi_platform()
+            && crate::profile::has_legacy_credential(&file_profile, auth_type)
+            && crate::profile::migrate_automatically(&profile_name)?
+        {
+            pair = load_pair()?;
+            file_profile = profile_from(&pair.file, &profile_name)?.clone();
+        }
+
+        let client_id = normalize(file_profile.client_id.clone());
+        let record = pair.records.state(&profile_name);
+        let reading = mode != LoadMode::Metadata && env_secret.is_none();
+        let enrolled_unread = matches!(record, RecordState::Valid(_))
+            && env_secret.is_none()
+            && mode == LoadMode::Offline;
+        let mut stored_credential = None;
+        let (source, credential_store) = if env_secret.is_some() {
+            (Source::Environment, "environment".to_string())
+        } else if let RecordState::Valid(record) = &record {
+            if reading && !enrolled_unread {
+                let (credential, binding, version) = crate::profile::read_enrolled(
+                    &profile_name,
+                    record,
+                    &instance,
+                    auth_type,
+                    username.as_deref(),
+                    client_id.as_deref(),
+                )?;
+                stored_credential = Some(credential);
+                (
+                    Source::Dpapi {
+                        binding: Box::new(binding),
+                        version,
+                    },
+                    record.backend.clone(),
+                )
+            } else {
+                if enrolled_unread {
+                    crate::profile::check_enrolled(
+                        &profile_name,
+                        record,
+                        &instance,
+                        auth_type,
+                        username.as_deref(),
+                        client_id.as_deref(),
+                    )?;
+                }
+                (Source::None, record.backend.clone())
+            }
+        } else if let RecordState::Unreadable(reason) = &record {
+            return Err(ApiError::InvalidInput(format!(
+                "the enrollment record for {profile_name} in {} is unreadable ({reason}); run `servicenow auth login {profile_name}` to replace it",
+                records_path().display()
+            )));
+        } else if file_profile.legacy_secret(auth_type).is_some() {
+            if reading {
+                check_local(
+                    &profile_name,
+                    &file_profile,
+                    &instance,
+                    auth_type,
+                    username.as_deref(),
+                    client_id.as_deref(),
+                )?;
+            }
+            (Source::Legacy, "legacy-config".to_string())
         } else {
             match file_profile.credential_store.as_deref() {
-                Some("keyring") => "os-keychain",
-                Some("file") => "config-file",
-                _ => "none",
+                Some("keyring") => {
+                    if reading {
+                        check_local(
+                            &profile_name,
+                            &file_profile,
+                            &instance,
+                            auth_type,
+                            username.as_deref(),
+                            client_id.as_deref(),
+                        )?;
+                        stored_credential = Some(credentials::load(&profile_name)?);
+                    }
+                    (Source::Keyring, "os-keychain".to_string())
+                }
+                Some("file" | "plaintext") => {
+                    if reading {
+                        check_local(
+                            &profile_name,
+                            &file_profile,
+                            &instance,
+                            auth_type,
+                            username.as_deref(),
+                            client_id.as_deref(),
+                        )?;
+                        stored_credential = file_profile.credential.clone();
+                    }
+                    (Source::Plaintext, "config-file".to_string())
+                }
+                Some("dpapi") => {
+                    if reading {
+                        return Err(crate::dpapi::not_signed_in(&profile_name));
+                    }
+                    (Source::None, crate::dpapi::platform_backend().name().into())
+                }
+                None => (Source::None, "none".to_string()),
+                Some(other) => return Err(unknown_marker(&profile_name, other)),
             }
         };
-        let stored_credential = if env_secret.is_none() && legacy_secret.is_none() {
-            match file_profile.credential_store.as_deref() {
-                Some("keyring") => Some(credentials::load(&profile_name)?),
-                Some("file") => file_profile.credential.clone(),
-                _ => None,
-            }
+        let legacy_secret = matches!(source, Source::Legacy)
+            .then(|| file_profile.legacy_secret(auth_type))
+            .flatten();
+        let loaded = Loaded::of(&file_profile, stored_credential.as_ref());
+        let secret = if mode == LoadMode::Metadata || enrolled_unread {
+            String::new()
         } else {
-            None
-        };
-        let secret = env_secret
-            .or(legacy_secret)
-            .or_else(|| {
-                stored_credential
-                    .as_ref()
-                    .map(|value| value.secret().into())
-            })
-            .ok_or_else(|| {
-                ApiError::InvalidInput(match auth_type {
-                    AuthType::Basic => "No password configured. Run `servicenow init`.".into(),
-                    AuthType::Browser => {
-                        "No browser session configured. Run `servicenow auth login`.".into()
-                    }
-                    AuthType::Bearer | AuthType::OAuth => {
-                        "No access token configured. Run `servicenow init`.".into()
-                    }
+            env_secret
+                .or(legacy_secret)
+                .or_else(|| {
+                    stored_credential
+                        .as_ref()
+                        .map(|value| value.secret().into())
                 })
-            })?;
-        if matches!(auth_type, AuthType::Basic) && username.is_none() {
-            return Err(ApiError::InvalidInput(
-                "No username configured. Run `servicenow init`.".into(),
-            ));
+                .ok_or_else(|| {
+                    ApiError::InvalidInput(match auth_type {
+                        AuthType::Basic => "No password configured.".into(),
+                        AuthType::Browser => "No browser session configured.".into(),
+                        AuthType::Bearer | AuthType::OAuth => "No access token configured.".into(),
+                    })
+                })?
+        };
+        if mode != LoadMode::Metadata && matches!(auth_type, AuthType::Basic) && username.is_none()
+        {
+            return Err(ApiError::InvalidInput("No username configured.".into()));
         }
         let read_only = env("SERVICENOW_READ_ONLY")
             .map(|value| parse_bool(&value))
@@ -315,12 +655,14 @@ impl Config {
             auth_type,
             read_only,
             profile: profile_name,
-            client_id: normalize(file_profile.client_id),
+            client_id,
             oauth_scope: normalize(file_profile.oauth_scope),
             redirect_uri: normalize(file_profile.redirect_uri),
             oauth,
             browser_user_token,
-            credential_store: credential_store.into(),
+            credential_store,
+            source,
+            loaded,
         })
     }
 
@@ -350,13 +692,16 @@ impl Config {
             oauth: None,
             browser_user_token: None,
             credential_store: "environment".into(),
+            source: Source::Environment,
+            loaded: Loaded::default(),
         }
     }
 
+    /// Whether a rotated or refreshed credential is written back.
     pub fn uses_persistent_store(&self) -> bool {
         matches!(
-            self.credential_store.as_str(),
-            "os-keychain" | "config-file"
+            self.source,
+            Source::Keyring | Source::Plaintext | Source::Dpapi { .. }
         )
     }
 
@@ -376,15 +721,67 @@ impl Config {
         let user_token = self.browser_user_token.clone().ok_or_else(|| {
             ApiError::Other("stored browser credential has no matching user token".into())
         })?;
-        update_stored_credential(
-            &self.profile,
-            StoredCredential::Browser {
-                cookie: cookie.into(),
-                user_token,
-            },
-        )?;
-        self.secret = cookie.into();
+        let credential = StoredCredential::Browser {
+            cookie: cookie.into(),
+            user_token,
+        };
+        let written = match &mut self.source {
+            Source::Dpapi { binding, version } => {
+                match crate::profile::rotate_cookie(binding, version, &credential)? {
+                    Some(next) => {
+                        *version = next;
+                        true
+                    }
+                    None => false,
+                }
+            }
+            _ => self.write_back_local(&credential)?,
+        };
+        if written {
+            self.secret = cookie.into();
+        }
+        Ok(written)
+    }
+
+    /// Writes a refreshed credential of a keyring or plaintext profile, only if
+    /// the profile is exactly as this command loaded it.
+    pub(crate) fn write_back_local(&self, credential: &StoredCredential) -> Result<bool, ApiError> {
+        let lock = ConfigLock::acquire()?;
+        let mut pair = load_pair_locked(&lock)?;
+        let unchanged = matches!(pair.records.state(&self.profile), RecordState::Absent)
+            && match pair.file.section(&self.profile) {
+                None => false,
+                Some(section) => match self.source {
+                    Source::Keyring => credentials::load(&self.profile)
+                        .is_ok_and(|current| self.loaded.matches(section, Some(&current))),
+                    _ => self.loaded.matches(section, section.credential.as_ref()),
+                },
+            };
+        if !unchanged {
+            crate::profile::note(
+                "the profile changed while the command ran; the new credential was not saved",
+            );
+            return Ok(false);
+        }
+        crate::hooks::pause("writeback-compare")?;
+        match self.source {
+            Source::Keyring => credentials::store(&self.profile, credential)?,
+            _ => {
+                let section = section_mut(&mut pair.file, &self.profile)?;
+                section.credential = Some(credential.clone());
+                crate::profile::warn_unconfirmed(save_file(&pair.file, &lock)?);
+            }
+        }
         Ok(true)
+    }
+
+    /// The enrolled entry and version the credential was read from, when it
+    /// came from the DPAPI store.
+    pub(crate) fn dpapi_entry(&self) -> Option<(&Binding, &Version)> {
+        match &self.source {
+            Source::Dpapi { binding, version } => Some((binding, version)),
+            _ => None,
+        }
     }
 }
 
@@ -425,20 +822,6 @@ pub fn init_document() -> serde_json::Value {
     })
 }
 
-pub fn save_profile(name: &str, profile: ProfileConfig, make_active: bool) -> Result<(), ApiError> {
-    validate_profile_name(name)?;
-    let mut file = load_file()?;
-    if name == "default" {
-        file.default = profile;
-    } else {
-        file.profiles.insert(name.into(), profile);
-    }
-    if make_active {
-        file.active_profile = Some(name.into());
-    }
-    save_file(&file)
-}
-
 pub fn profile_defaults(name: &str) -> Result<Option<ProfileDefaults>, ApiError> {
     validate_profile_name(name)?;
     let file = load_file()?;
@@ -457,46 +840,15 @@ pub fn profile_defaults(name: &str) -> Result<Option<ProfileDefaults>, ApiError>
         client_id: profile.client_id.clone(),
         oauth_scope: profile.oauth_scope.clone(),
         redirect_uri: profile.redirect_uri.clone(),
+        credential_store: profile.credential_store.clone(),
     }))
-}
-
-pub fn update_stored_credential(name: &str, credential: StoredCredential) -> Result<(), ApiError> {
-    let mut file = load_file()?;
-    let profile = profile_from_mut(&mut file, name)?;
-    match profile.credential_store.as_deref() {
-        Some("keyring") => credentials::store(name, &credential),
-        Some("file") => {
-            profile.credential = Some(credential);
-            save_file(&file)
-        }
-        _ => Err(ApiError::InvalidInput(format!(
-            "profile '{name}' has no persistent credential store"
-        ))),
-    }
-}
-
-pub fn delete_stored_credential(name: &str) -> Result<bool, ApiError> {
-    let mut file = load_file()?;
-    let profile = profile_from_mut(&mut file, name)?;
-    match profile.credential_store.as_deref() {
-        Some("keyring") => credentials::delete(name),
-        Some("file") => {
-            let removed = profile.credential.take().is_some();
-            if removed {
-                profile.credential_store = None;
-                save_file(&file)?;
-            }
-            Ok(removed)
-        }
-        _ => Ok(false),
-    }
 }
 
 pub fn profile_summaries() -> Result<Vec<ProfileSummary>, ApiError> {
     let file = load_file()?;
     let active = file.active_profile.as_deref().unwrap_or("default");
     let mut profiles = Vec::new();
-    if file.default.instance.is_some() {
+    if !file.default.is_blank() {
         profiles.push(summary("default", active, &file.default));
     }
     profiles.extend(
@@ -515,29 +867,12 @@ pub fn active_profile_name() -> Result<String, ApiError> {
 
 pub fn use_profile(name: &str) -> Result<(), ApiError> {
     validate_profile_name(name)?;
+    let lock = ConfigLock::acquire()?;
     let mut file = load_file()?;
     profile_from(&file, name)?;
     file.active_profile = Some(name.into());
-    save_file(&file)
-}
-
-pub fn remove_profile(name: &str) -> Result<bool, ApiError> {
-    validate_profile_name(name)?;
-    let mut file = load_file()?;
-    let removed = if name == "default" {
-        let existed = file.default.instance.is_some();
-        file.default = ProfileConfig::default();
-        existed
-    } else {
-        file.profiles.remove(name).is_some()
-    };
-    if removed {
-        if file.active_profile.as_deref() == Some(name) {
-            file.active_profile = None;
-        }
-        save_file(&file)?;
-    }
-    Ok(removed)
+    crate::profile::warn_unconfirmed(save_file(&file, &lock)?);
+    Ok(())
 }
 
 pub fn validate_profile_name(name: &str) -> Result<(), ApiError> {
@@ -564,7 +899,7 @@ fn profile_from<'a>(file: &'a RawConfig, name: &str) -> Result<&'a ProfileConfig
             .profiles
             .keys()
             .map(String::as_str)
-            .chain(file.default.instance.is_some().then_some("default"))
+            .chain((!file.default.is_blank()).then_some("default"))
             .collect::<Vec<_>>()
             .join(", ");
         ApiError::NotFound(format!(
@@ -578,15 +913,12 @@ fn profile_from<'a>(file: &'a RawConfig, name: &str) -> Result<&'a ProfileConfig
     })
 }
 
-fn profile_from_mut<'a>(
+pub(crate) fn section_mut<'a>(
     file: &'a mut RawConfig,
     name: &str,
 ) -> Result<&'a mut ProfileConfig, ApiError> {
     if name == "default" {
-        return file
-            .default
-            .instance
-            .is_some()
+        return (!file.default.is_blank())
             .then_some(&mut file.default)
             .ok_or_else(|| {
                 ApiError::NotFound("config profile 'default'. Available: none defined".into())
@@ -612,7 +944,7 @@ fn summary(name: &str, active: &str, profile: &ProfileConfig) -> ProfileSummary 
     }
 }
 
-fn load_file() -> Result<RawConfig, ApiError> {
+pub(crate) fn load_file() -> Result<RawConfig, ApiError> {
     let path = config_path();
     match std::fs::read_to_string(&path) {
         Ok(content) => toml::from_str(&content).map_err(|error| {
@@ -626,34 +958,63 @@ fn load_file() -> Result<RawConfig, ApiError> {
     }
 }
 
-fn save_file(file: &RawConfig) -> Result<(), ApiError> {
-    let path = config_path();
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    std::fs::create_dir_all(parent).map_err(|error| {
-        ApiError::Other(format!("failed to create {}: {error}", parent.display()))
-    })?;
+/// Writes `config.toml` under the configuration lock.
+pub(crate) fn save_file(file: &RawConfig, lock: &ConfigLock) -> Result<Commit, ApiError> {
     let content = toml::to_string_pretty(file)
         .map_err(|error| ApiError::Other(format!("failed to encode config: {error}")))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| ApiError::Other(format!("failed to create config file: {error}")))?;
-    temp.write_all(content.as_bytes())
-        .map_err(|error| ApiError::Other(format!("failed to write config file: {error}")))?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|error| ApiError::Other(format!("failed to sync config file: {error}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        temp.as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))
-            .map_err(|error| ApiError::Other(format!("failed to protect config file: {error}")))?;
-    }
-    temp.persist(&path)
-        .map_err(|error| ApiError::Other(format!("failed to replace config file: {error}")))?;
-    Ok(())
+    persist(&config_path(), content.as_bytes(), lock)
 }
 
-fn config_dir() -> Option<PathBuf> {
+pub(crate) fn unknown_marker(profile: &str, marker: &str) -> ApiError {
+    ApiError::InvalidInput(format!(
+        "unknown credential_store `{marker}` in profile {profile}; this servicenow-cli is older than the one that wrote it, or the config was edited"
+    ))
+}
+
+/// Refuses a locally stored credential whose profile records other values than
+/// the effective ones. A value the profile does not record is not compared.
+fn check_local(
+    profile: &str,
+    section: &ProfileConfig,
+    instance: &str,
+    auth_type: AuthType,
+    username: Option<&str>,
+    client_id: Option<&str>,
+) -> Result<(), ApiError> {
+    let section = &section.trimmed();
+    let mut differs = false;
+    if let Some(saved) = section.instance.as_deref() {
+        differs |= origin_of(saved)? != origin_of(instance)?;
+    }
+    if let Some(saved) = section.auth_type.as_deref() {
+        differs |= saved
+            .parse::<AuthType>()
+            .map_or(true, |saved| saved.as_str() != auth_type.as_str());
+    }
+    if matches!(auth_type, AuthType::Basic | AuthType::Browser)
+        && let Some(saved) = section.username.as_deref()
+    {
+        differs |= username != Some(saved);
+    }
+    if matches!(auth_type, AuthType::OAuth)
+        && let Some(saved) = section.client_id.as_deref()
+    {
+        differs |= client_id != Some(saved);
+    }
+    if differs {
+        Err(ApiError::InvalidInput(format!(
+            "the saved sign-in for {profile} is for {}/{}/{}/{}; sign in again or use the environment variables",
+            section.instance.as_deref().unwrap_or("-"),
+            section.username.as_deref().unwrap_or("-"),
+            section.auth_type.as_deref().unwrap_or("-"),
+            section.client_id.as_deref().unwrap_or("-"),
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn config_dir() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("SERVICENOW_CONFIG_DIR").filter(|value| !value.is_empty())
     {
         return Some(PathBuf::from(path));
@@ -720,6 +1081,7 @@ mod tests {
     /// from the test hook that freezes the TUI clock, and every listed one is read.
     #[test]
     fn environment_lists_every_variable_read() {
+        use std::path::Path;
         fn collect(dir: &Path, read: &mut std::collections::BTreeSet<String>) {
             for entry in std::fs::read_dir(dir).unwrap() {
                 let path = entry.unwrap().path();
@@ -751,6 +1113,13 @@ mod tests {
             &mut read,
         );
         assert!(read.remove("SERVICENOW_TUI_SNAPSHOT"), "test hook found");
+        for hook in [
+            "SERVICENOW_TEST_KEYRING_DIR",
+            "SERVICENOW_TEST_WRITE_FAULT",
+            "SERVICENOW_TEST_PAUSE",
+        ] {
+            assert!(read.remove(hook), "test hook {hook} found");
+        }
         let listed: std::collections::BTreeSet<String> =
             ENVIRONMENT.iter().map(|var| var.name.to_string()).collect();
         assert_eq!(listed, read);
@@ -816,6 +1185,8 @@ mod tests {
             oauth: None,
             browser_user_token: Some("environment-user-token".into()),
             credential_store: "environment".into(),
+            source: Source::Environment,
+            loaded: Loaded::default(),
         };
 
         assert!(

@@ -253,8 +253,11 @@ pub fn exit_code(error: &ApiError) -> i32 {
     }
 }
 
-pub fn print_error(error: &ApiError, machine_readable: bool) {
-    let remediation = error_remediation(error);
+/// Prints `error` with its remediation. `profile` is the profile the command
+/// used, which a remediation command names: `init` and `auth login` default
+/// to `default`, not to the active profile.
+pub fn print_error(error: &ApiError, machine_readable: bool, profile: Option<&str>) {
+    let remediation = error_remediation(error, profile);
     if machine_readable {
         let mut body = serde_json::json!({
             "kind": error_kind(error),
@@ -273,34 +276,52 @@ pub fn print_error(error: &ApiError, machine_readable: bool) {
     }
 }
 
-fn error_remediation(error: &ApiError) -> Option<&'static str> {
+fn error_remediation(error: &ApiError, profile: Option<&str>) -> Option<String> {
     let message = error.to_string();
-    if message.contains("No ServiceNow instance configured")
+    let command = |name: &str| match profile {
+        Some(profile) => format!("`servicenow {name} --profile {profile}"),
+        None => format!("`servicenow {name}"),
+    };
+    if message.contains("No browser session configured") {
+        Some(format!(
+            "run {} --method browser` to sign in",
+            command("auth login")
+        ))
+    } else if message.contains("No ServiceNow instance configured")
         || message.contains("No username configured")
         || message.contains("No credential configured")
         || message.contains("No password configured")
-        || message.contains("No browser session configured")
         || message.contains("No access token configured")
     {
-        Some("run `servicenow init` to connect an instance securely")
+        Some(format!(
+            "run {}` to connect an instance securely",
+            command("init")
+        ))
     } else if matches!(error, ApiError::Auth(_))
         && message.contains("appears to use")
         && message.contains("SSO")
     {
-        Some("retry with `servicenow init --method browser`; no OAuth application is required")
+        Some(format!(
+            "retry with {} --method browser`; no OAuth application is required",
+            command("init")
+        ))
     } else {
         match error {
-            ApiError::Auth(_) if message.contains("browser session") => {
-                Some("run `servicenow auth login --method browser` to sign in again")
-            }
-            ApiError::Auth(_) => Some("run `servicenow auth login` to refresh your credentials"),
+            ApiError::Auth(_) if message.contains("browser session") => Some(format!(
+                "run {} --method browser` to sign in again",
+                command("auth login")
+            )),
+            ApiError::Auth(_) => Some(format!(
+                "run {}` to sign in again",
+                command("auth login")
+            )),
             ApiError::Permission(_) => Some(
-                "your credentials work, but this account lacks the role or ACL the operation needs; ask a ServiceNow administrator, or use an account that has it",
+                "your credentials work, but this account lacks the role or ACL the operation needs; ask a ServiceNow administrator, or use an account that has it".into(),
             ),
             ApiError::NotOrdered { .. } => Some(
-                "see what your cart holds with `servicenow catalog cart show`, then order it with `servicenow catalog cart submit` or empty it with `servicenow catalog cart clear`; do not retry the order, because every attempt adds another cart item; if the portal shows a cart of its own, submit the item from one cart only, since each submitted copy is a separate order",
+                "see what your cart holds with `servicenow catalog cart show`, then order it with `servicenow catalog cart submit` or empty it with `servicenow catalog cart clear`; do not retry the order, because every attempt adds another cart item; if the portal shows a cart of its own, submit the item from one cart only, since each submitted copy is a separate order".into(),
             ),
-            ApiError::RateLimit => Some("wait briefly, then retry the command"),
+            ApiError::RateLimit => Some("wait briefly, then retry the command".into()),
             _ => None,
         }
     }
@@ -333,8 +354,39 @@ mod tests {
             "browser session expired or was rejected: User is not authenticated".into(),
         );
         assert_eq!(
-            error_remediation(&error),
+            error_remediation(&error, None).as_deref(),
             Some("run `servicenow auth login --method browser` to sign in again")
         );
+    }
+
+    /// `init` and `auth login` default to the `default` profile, so advice
+    /// that leaves the profile out signs in the wrong one.
+    #[test]
+    fn remediation_commands_name_the_profile_the_command_used() {
+        let cases = [
+            (
+                ApiError::Auth("the server rejected the saved sign-in".into()),
+                "run `servicenow auth login --profile work` to sign in again",
+            ),
+            (
+                ApiError::Auth("browser session expired or was rejected".into()),
+                "run `servicenow auth login --profile work --method browser` to sign in again",
+            ),
+            (
+                ApiError::InvalidInput("No browser session configured.".into()),
+                "run `servicenow auth login --profile work --method browser` to sign in",
+            ),
+            (
+                ApiError::InvalidInput("No password configured.".into()),
+                "run `servicenow init --profile work` to connect an instance securely",
+            ),
+        ];
+        for (error, expected) in cases {
+            assert_eq!(
+                error_remediation(&error, Some("work")).as_deref(),
+                Some(expected),
+                "{error}"
+            );
+        }
     }
 }

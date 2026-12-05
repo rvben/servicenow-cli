@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::io::Write;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -224,18 +223,21 @@ fn save(profile: &str, metadata: &TableMetadata) -> Result<(), ApiError> {
     let parent = path
         .parent()
         .ok_or_else(|| ApiError::Other("metadata cache path has no parent".into()))?;
+    let content = serde_json::to_vec_pretty(metadata)
+        .map_err(|error| ApiError::Other(format!("failed to encode metadata: {error}")))?;
+    let lock_dir = cache_dir().join("metadata");
+    let _lock = match crate::files::cache_lock(&lock_dir) {
+        Ok(lock) => lock,
+        Err(error) if crate::files::is_lock_timeout(&error) => {
+            crate::profile::note("the metadata cache is busy; the cache write was skipped");
+            return Ok(());
+        }
+        Err(error) => return Err(error),
+    };
     std::fs::create_dir_all(parent).map_err(|error| {
         ApiError::Other(format!("failed to create {}: {error}", parent.display()))
     })?;
-    let content = serde_json::to_vec_pretty(metadata)
-        .map_err(|error| ApiError::Other(format!("failed to encode metadata: {error}")))?;
-    let mut temp = tempfile::NamedTempFile::new_in(parent)
-        .map_err(|error| ApiError::Other(format!("failed to create metadata cache: {error}")))?;
-    temp.write_all(&content)
-        .map_err(|error| ApiError::Other(format!("failed to write metadata cache: {error}")))?;
-    temp.persist(&path)
-        .map_err(|error| ApiError::Other(format!("failed to replace metadata cache: {error}")))?;
-    Ok(())
+    crate::files::write_keyed("metadata", &path, &content).map(|_| ())
 }
 
 fn cache_path(profile: &str, table: &str) -> PathBuf {

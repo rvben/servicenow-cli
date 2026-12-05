@@ -17,11 +17,16 @@ interactive setup asks you to choose browser sign-in, managed OAuth, a
 local/service-account password, or an access token. The probe never sends
 credentials and never follows a redirect to the external identity provider.
 
-The credential is stored in Keychain Access on macOS, Credential Manager on
-Windows, or the platform credential service on Linux. The profile's instance,
+The credential is stored in Keychain Access on macOS, in the DPAPI store on
+Windows and WSL2 (see [Credential stores](#credential-stores)), or the platform
+credential service on Linux. The profile's instance,
 username, authentication type, and safety mode are stored in the configuration
 file. Pass `--method browser`, `basic`, `oauth`, or `bearer` to select a method
 explicitly.
+
+A new profile name cannot start with `-`, which commands would read as an
+option. A profile saved under such a name by an earlier version still works
+when you pass it as `--profile=-name`.
 
 ## Sign in from the TUI
 
@@ -184,19 +189,91 @@ The timestamped stderr log includes only allowlisted stage transitions and HTTP
 status codes. It never includes URLs, cookies, tokens, usernames, executable
 paths, PowerShell output, or browser page content.
 
-WSL2 and minimal Linux installations often have no Secret Service provider.
-After authentication succeeds, setup automatically stores the credential in the
-CLI config file and warns where it was saved. The file is created with mode
-`0600` on Unix, but the credential is plaintext. Cancelling or failing browser
-sign-in writes nothing.
+## Credential stores
 
-To select file storage explicitly:
+`--credential-store auto|dpapi|keyring|plaintext` selects where a sign-in is
+kept. `auto` is the default and never falls back to a weaker store silently:
+
+| Store | Where | Chosen by `auto` |
+| --- | --- | --- |
+| `dpapi` | An encrypted entry that only the same Windows user can decrypt (Windows DPAPI), written through the Windows host on WSL2 | On WSL2 and Windows |
+| `keyring` | macOS Keychain, Secret Service on Linux (on Windows, existing `keyring` profiles still work; new sign-ins use `dpapi`) | Elsewhere |
+| `plaintext` | The CLI config file, mode `0600` on Unix | Never |
+
+On WSL2 and Windows, `dpapi` profiles keep an enrollment record in
+`enrollment.toml` next to `config.toml`. The record binds the profile to the
+instance, authentication type and Windows user, so a sign-in is never sent to a
+different instance. A request that finds the store unavailable fails with a
+retryable error and sends nothing.
+
+When no keychain is available, `auto` fails and names the plaintext option
+instead of writing a file. Plaintext storage is explicit. `--insecure-storage` is an alias for
+`--credential-store plaintext`. The file is created with mode `0600` on Unix,
+but the credential is plaintext. Cancelling or failing browser sign-in writes
+nothing:
 
 ```sh
-servicenow init --profile work --insecure-storage \
+servicenow init --profile work --credential-store plaintext \
   --instance company --method basic --username api-user \
   --secret-stdin
 ```
+
+Move a legacy plaintext profile (one saved with the `file` marker or with an
+inline `password` or `token` field) into the DPAPI store with
+`servicenow auth migrate --profile work`. It copies the secret, leaves the
+config untouched, and prints where plaintext copies remain. Run
+`servicenow auth verify --profile work` to check that the entry can be read and
+matches its profile, then `servicenow auth forget-plaintext --profile work` to
+remove the plaintext copies once the entry has been checked. In JSON,
+`auth migrate` reports `migrated`, `plaintextLocations` (the copies that remain
+now, whether or not this run moved anything) and `confirmed`: whether this
+run's record write is on disk, or `null` when it wrote nothing. When it is
+`false`, running `auth migrate` again changes nothing; run `auth verify` and
+`auth forget-plaintext` as above, which also reports `confirmed` for its
+config rewrite; when that is `false`, run `auth forget-plaintext` again to
+confirm it. A copy left behind by an interrupted earlier write of a profile
+that is not enrolled in the DPAPI store stays until you enroll the profile with
+`servicenow auth login work --credential-store dpapi` and then run
+`auth forget-plaintext`. If you changed the
+password, bearer token or client secret in the config after migrating, the
+plaintext is the newer secret: `forget-plaintext` keeps it and asks you to
+store it with `servicenow auth login work --credential-store dpapi`. A `password`
+or `token` field that the profile's sign-in method does not use (a `token` on a
+basic profile, say) was never compared with the DPAPI entry, so
+`forget-plaintext` leaves it in the config, lists it among the remaining
+plaintext locations and warns; delete it by hand if you no longer need it. On WSL2 and Windows
+the first credential load of a legacy `file` profile migrates it automatically. A
+profile saved with `--credential-store plaintext` keeps its plaintext by
+choice, so `auth migrate` leaves it alone; move it with
+`servicenow auth login work --credential-store dpapi`. A profile that records
+no instance, username (basic) or client ID (OAuth) cannot be migrated: the
+error prints the full `auth login` command to run, filled in with the profile's
+saved values and a placeholder for the missing one.
+
+`servicenow auth status` and `servicenow doctor` report `credentialStore`, the
+source the credential was read from: `os-keychain`, `config-file`
+(`--credential-store plaintext`), `wsl-dpapi`, `windows-dpapi`, `environment`
+(a `SERVICENOW_*` secret variable) or `legacy-config` (an inline `password` or
+`token` field). They also list the plaintext locations that remain and any
+orphaned records, and `servicenow doctor` checks the store for enrolled
+profiles. `servicenow profile list` reports each profile's saved
+`credential_store` setting instead: `keyring`, `plaintext`, `dpapi`, the
+legacy `file`, or `configuration/environment` when none is saved.
+
+The two `verified` fields answer different questions. In `auth status`,
+`verified: true` means the instance accepted the credential and returned your
+identity; `--offline` reports `verified: false` because it asks nothing. In
+`auth verify`, `verified: true` means the profile's own stored sign-in can be
+read and matches the profile, and only `--online` also checks it against the
+instance (its `online` field says which). `auth verify` checks stored sign-ins
+only: a legacy inline `password` or `token` field is refused with the next
+step to store it.
+
+`servicenow auth logout` and `servicenow profile remove` delete the store entry
+and the record together. If the entry cannot be deleted, the command says so:
+the leftover entry stays encrypted for the same Windows user. Both warn about
+plaintext copies of the credential that remain on disk and list them in JSON
+as `plaintextLocations`.
 
 To avoid persistent credential storage entirely, set `SERVICENOW_PASSWORD` for
 Basic authentication, `SERVICENOW_COOKIE` for an existing ServiceNow session,
@@ -204,6 +281,13 @@ Basic authentication, `SERVICENOW_COOKIE` for an existing ServiceNow session,
 for bearer/OAuth authentication. Environment variables take precedence over
 credentials stored by a profile. Treat session values as passwords and never
 put them in command arguments, shell history, or logs.
+
+A stored credential is only used for the instance, auth type, username and
+OAuth client id it was saved for. If `--instance`, `--username` or their
+environment variables point a profile elsewhere, the command stops with "the
+saved sign-in for PROFILE is for ..." and sends nothing, so a saved secret
+never reaches another host. Sign in again for the new values, or supply the
+secret through the environment variables above, which are used as given.
 
 ## Managed OAuth
 

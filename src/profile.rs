@@ -1,0 +1,1796 @@
+//! Profile transactions: the frame that serializes a change to one profile's
+//! sign-in across processes, and the operations that run in it (sign-in,
+//! logout, removal, forgetting plaintext, migration, verification).
+//!
+//! A change to a profile touches up to three stores: the DPAPI entry, the
+//! keyring entry, and the pair `config.toml` + `enrollment.toml`. The frame
+//! takes the entry lock of the profile's enrolled binding (and of the binding
+//! a DPAPI sign-in creates), in entry-id order, then the configuration lock,
+//! and re-reads the pair under the lock. If the re-read implies another set
+//! of entry locks, everything is released and the frame starts again.
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use dpapi_store::{
+    Binding, Commit, DistroGuid, EntryGuard, Error, ErrorKind, Expected, Lookup, Migration,
+    Removal, Snapshot, Store, Timing, Version,
+};
+use zeroize::Zeroizing;
+
+use crate::api::{ApiError, normalize_instance};
+use crate::config::{
+    AuthType, Pair, ProfileConfig, RawConfig, config_path, load_pair, load_pair_locked, save_file,
+    section_mut, unknown_marker, validate_profile_name,
+};
+use crate::credentials::{self, StoredCredential};
+use crate::dpapi::{self, Identity, check_size, not_signed_in, open_store, store_error};
+use crate::enrollment::{Enrollment, Facts, RecordState, Records};
+use crate::files::{ConfigLock, is_lock_timeout};
+
+static VERBOSE: AtomicBool = AtomicBool::new(false);
+
+/// Turns the `--verbose` notes on or off for this process.
+pub fn set_verbose(on: bool) {
+    VERBOSE.store(on, Ordering::Relaxed);
+}
+
+/// A secret-free note shown only under `--verbose`.
+pub fn note(message: &str) {
+    if VERBOSE.load(Ordering::Relaxed) {
+        eprintln!("{message}");
+    }
+}
+
+pub fn warn(message: &str) {
+    eprintln!("warning: {message}");
+}
+
+/// Warns when a durable write could not be confirmed on disk.
+pub fn warn_unconfirmed(commit: Commit) {
+    if commit == Commit::NotConfirmed {
+        warn(
+            "the change is saved but not confirmed on disk; a power loss now could bring back the previous contents",
+        );
+    }
+}
+
+const GUARD_WAIT: Duration = Duration::from_secs(90);
+const RESTARTS: usize = 3;
+
+/// Runs `take` until `confirm` accepts what it took, restarting at most
+/// `RESTARTS` times. A restart releases what `take` returned.
+fn acquire_with<H>(
+    mut take: impl FnMut() -> Result<H, ApiError>,
+    mut confirm: impl FnMut(&mut H) -> Result<bool, ApiError>,
+    mut restarted: impl FnMut(),
+) -> Result<H, ApiError> {
+    for attempt in 0..=RESTARTS {
+        let mut held = take()?;
+        if confirm(&mut held)? {
+            return Ok(held);
+        }
+        drop(held);
+        if attempt < RESTARTS {
+            restarted();
+        }
+    }
+    Err(ApiError::Other(
+        "the profile is being changed by another servicenow process; retry in a moment".into(),
+    ))
+}
+
+/// What the enrollment record says about a profile on this machine.
+enum Prior {
+    Absent,
+    Unreadable,
+    Foreign(Box<Enrollment>),
+    Own(Box<Enrollment>, Box<Binding>),
+}
+
+fn prior_of(profile: &str, pair: &Pair, identity: Option<&Identity>) -> Prior {
+    match pair.records.state(profile) {
+        RecordState::Absent => Prior::Absent,
+        RecordState::Unreadable(_) => Prior::Unreadable,
+        RecordState::Valid(record) => match identity {
+            Some(identity) if !record.is_foreign(identity) => match record.binding(profile) {
+                Ok(binding) => Prior::Own(record, Box::new(binding)),
+                Err(_) => Prior::Unreadable,
+            },
+            _ => Prior::Foreign(record),
+        },
+    }
+}
+
+fn needs_store(profile: &str, pair: &Pair, extra: Option<&Binding>) -> bool {
+    extra.is_some() || matches!(pair.records.state(profile), RecordState::Valid(_))
+}
+
+fn guard_bindings(
+    profile: &str,
+    pair: &Pair,
+    identity: Option<&Identity>,
+    extra: Option<&Binding>,
+) -> Vec<Binding> {
+    let mut bindings = Vec::new();
+    if let Prior::Own(_, binding) = prior_of(profile, pair, identity) {
+        bindings.push(*binding);
+    }
+    bindings.extend(extra.cloned());
+    bindings.sort_by(|a, b| a.entry_id().as_str().cmp(b.entry_id().as_str()));
+    bindings.dedup_by(|a, b| a.entry_id().as_str() == b.entry_id().as_str());
+    bindings
+}
+
+fn ids_of(bindings: &[Binding]) -> Vec<String> {
+    bindings
+        .iter()
+        .map(|binding| binding.entry_id().as_str().to_string())
+        .collect()
+}
+
+/// The held state of a profile change: the entry guards, the configuration
+/// lock and the pair read under it.
+pub(crate) struct Held {
+    store: Option<Store>,
+    guards: Vec<EntryGuard>,
+    ids: Vec<String>,
+    lock: ConfigLock,
+    pair: Pair,
+}
+
+/// A failed `set` of an entry.
+enum Put {
+    Failed(ApiError),
+    /// The store reported an unknown outcome and neither the read that should
+    /// settle it nor the repeated `set` confirmed the entry.
+    Unknown(String),
+}
+
+impl Held {
+    fn acquire(profile: &str, extra: Option<&Binding>) -> Result<Self, ApiError> {
+        acquire_with(
+            || {
+                let pair = load_pair()?;
+                let store = needs_store(profile, &pair, extra)
+                    .then(open_store)
+                    .transpose()?;
+                let identity = store.as_ref().map(Identity::of);
+                let bindings = guard_bindings(profile, &pair, identity.as_ref(), extra);
+                let mut guards = Vec::new();
+                if let Some(store) = &store {
+                    for binding in &bindings {
+                        guards.push(
+                            store
+                                .lock(binding, GUARD_WAIT)
+                                .map_err(|e| store_error(&e))?,
+                        );
+                    }
+                }
+                crate::hooks::pause("frame-guarded")?;
+                let lock = ConfigLock::acquire()?;
+                Ok(Self {
+                    store,
+                    guards,
+                    ids: ids_of(&bindings),
+                    lock,
+                    pair,
+                })
+            },
+            |held| {
+                let pair = load_pair_locked(&held.lock)?;
+                if needs_store(profile, &pair, extra) && held.store.is_none() {
+                    return Ok(false);
+                }
+                let identity = held.store.as_ref().map(Identity::of);
+                let ids = ids_of(&guard_bindings(profile, &pair, identity.as_ref(), extra));
+                if ids != held.ids {
+                    return Ok(false);
+                }
+                held.pair = pair;
+                Ok(true)
+            },
+            || note("profile changed by another process; restarting"),
+        )
+    }
+
+    fn identity(&self) -> Option<Identity> {
+        self.store.as_ref().map(Identity::of)
+    }
+
+    fn prior(&self, profile: &str) -> Prior {
+        prior_of(profile, &self.pair, self.identity().as_ref())
+    }
+
+    fn delete(&mut self, binding: &Binding) -> Result<Removal, Error> {
+        let store = self.store.as_ref().expect("a held guard has a store");
+        let guard = self
+            .guards
+            .iter_mut()
+            .find(|guard| guard.binding().entry_id().as_str() == binding.entry_id().as_str())
+            .expect("the binding's guard is held");
+        store.delete(guard)
+    }
+
+    /// Replaces the secret of `binding`'s entry, settling an unknown outcome
+    /// by reading the entry back.
+    fn put(&mut self, binding: &Binding, bytes: &[u8]) -> Result<(), Put> {
+        let store = self.store.as_ref().expect("a held guard has a store");
+        let guard = self
+            .guards
+            .iter_mut()
+            .find(|guard| guard.binding().entry_id().as_str() == binding.entry_id().as_str())
+            .expect("the binding's guard is held");
+        match store.set(guard, bytes) {
+            Ok(_) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::OutcomeUnknown => {
+                match store.get_locked(guard, Timing::Bounded) {
+                    Ok(Lookup::Found { secret, .. }) if secret.as_slice() == bytes => store
+                        .set(guard, bytes)
+                        .map(|_| ())
+                        .map_err(|error| Put::Unknown(error.to_string())),
+                    Ok(_) => Err(Put::Failed(store_error(&error))),
+                    Err(read) => Err(Put::Unknown(read.to_string())),
+                }
+            }
+            Err(error) => Err(Put::Failed(store_error(&error))),
+        }
+    }
+
+    fn read(&mut self, binding: &Binding) -> Result<Lookup, Error> {
+        let store = self.store.as_ref().expect("a held guard has a store");
+        let guard = self
+            .guards
+            .iter()
+            .find(|guard| guard.binding().entry_id().as_str() == binding.entry_id().as_str())
+            .expect("the binding's guard is held");
+        store.get_locked(guard, Timing::Bounded)
+    }
+}
+
+fn kind_of(credential: &StoredCredential) -> &'static str {
+    match credential {
+        StoredCredential::Basic { .. } => "basic",
+        StoredCredential::Browser { .. } => "browser",
+        StoredCredential::Bearer { .. } => "bearer",
+        StoredCredential::OAuth { .. } => "oauth",
+    }
+}
+
+fn credential_bytes(credential: &StoredCredential) -> Result<Zeroizing<Vec<u8>>, ApiError> {
+    let bytes = Zeroizing::new(
+        serde_json::to_vec(credential)
+            .map_err(|error| ApiError::Other(format!("failed to encode credential: {error}")))?,
+    );
+    check_size(kind_of(credential), &bytes)?;
+    Ok(bytes)
+}
+
+fn parse_credential(bytes: &[u8]) -> Result<StoredCredential, ApiError> {
+    serde_json::from_slice(bytes)
+        .map_err(|_| ApiError::Auth("the stored sign-in cannot be read; sign in again".into()))
+}
+
+fn auth_type_of(section: &ProfileConfig) -> Result<AuthType, ApiError> {
+    section
+        .auth_type
+        .as_deref()
+        .map(str::parse)
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+/// Whether the section keeps a credential `migrate` can move into the store.
+pub fn has_legacy_credential(section: &ProfileConfig, auth_type: AuthType) -> bool {
+    section.legacy_secret(auth_type).is_some()
+        || (section.credential_store.as_deref() == Some("file") && section.credential.is_some())
+}
+
+// ---------------------------------------------------------------------------
+// Reading an enrolled credential
+// ---------------------------------------------------------------------------
+
+/// Checks that an enrolled sign-in belongs to this distro and user and
+/// matches the effective instance, auth type, username and client id,
+/// without starting the bridge. Returns the opened store.
+pub fn check_enrolled(
+    profile: &str,
+    record: &Enrollment,
+    instance: &str,
+    auth_type: AuthType,
+    username: Option<&str>,
+    client_id: Option<&str>,
+) -> Result<Store, ApiError> {
+    let store = open_store()?;
+    if record.is_foreign(&Identity::of(&store)) {
+        return Err(ApiError::InvalidInput(format!(
+            "the sign-in for {profile} belongs to {}; sign in here with `servicenow auth login {profile}`",
+            record.owner()
+        )));
+    }
+    record.check_effective(profile, instance, auth_type, username, client_id)?;
+    Ok(store)
+}
+
+/// Reads the credential a profile's record addresses, after checking that the
+/// record belongs to this machine and matches the effective values.
+pub fn read_enrolled(
+    profile: &str,
+    record: &Enrollment,
+    instance: &str,
+    auth_type: AuthType,
+    username: Option<&str>,
+    client_id: Option<&str>,
+) -> Result<(StoredCredential, Binding, Version), ApiError> {
+    let store = check_enrolled(profile, record, instance, auth_type, username, client_id)?;
+    let binding = record.binding(profile)?;
+    match store
+        .get(&binding, Timing::Bounded)
+        .map_err(|e| store_error(&e))?
+    {
+        Lookup::Missing => Err(not_signed_in(profile)),
+        Lookup::Found { secret, version } => {
+            let credential = parse_credential(&secret)?;
+            if kind_of(&credential) != auth_type.as_str() {
+                return Err(ApiError::InvalidInput(format!(
+                    "the stored sign-in for {profile} is not a {} sign-in; sign in again",
+                    auth_type.as_str()
+                )));
+            }
+            Ok((credential, binding, version))
+        }
+    }
+}
+
+/// Stores a rotated browser cookie if the entry is still the version the
+/// command read. `None` means the rotation was skipped.
+pub fn rotate_cookie(
+    binding: &Binding,
+    version: &Version,
+    credential: &StoredCredential,
+) -> Result<Option<Version>, ApiError> {
+    let bytes = credential_bytes(credential)?;
+    let store = open_store()?;
+    let mut guard = match store.lock(binding, Duration::from_secs(5)) {
+        Ok(guard) => guard,
+        Err(error) if error.kind() == ErrorKind::LockTimeout => {
+            note(
+                "the sign-in is being changed by another process; the rotated cookie was not saved",
+            );
+            return Ok(None);
+        }
+        Err(error) => {
+            warn(&format!(
+                "the rotated cookie was not saved: {}",
+                store_error(&error)
+            ));
+            return Ok(None);
+        }
+    };
+    match store.set_if(
+        &mut guard,
+        Expected::Version(*version),
+        &bytes,
+        Timing::Bounded,
+    ) {
+        Ok(dpapi_store::Conditional::Stored(next)) => Ok(Some(next)),
+        Ok(dpapi_store::Conditional::Changed) => {
+            note(
+                "the stored sign-in changed while the command ran; the rotated cookie was not saved",
+            );
+            Ok(None)
+        }
+        Err(error) => {
+            warn(&format!(
+                "the rotated cookie was not saved: {}",
+                store_error(&error)
+            ));
+            Ok(None)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sign-in
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Target {
+    Dpapi,
+    Keyring,
+    Plaintext,
+    /// A saved profile without a credential (an OAuth setup awaiting its client ID).
+    Draft,
+}
+
+pub struct SignIn<'a> {
+    pub profile: &'a str,
+    /// The profile section without credential marker or inline credential.
+    pub section: ProfileConfig,
+    pub credential: Option<&'a StoredCredential>,
+    pub target: Target,
+}
+
+/// The result of the secret-free availability check.
+pub struct Preflight {
+    guid: Option<DistroGuid>,
+}
+
+/// Checks the DPAPI store before any secret is read or browser started.
+pub fn preflight() -> Result<Preflight, ApiError> {
+    let store = open_store()?;
+    Ok(Preflight {
+        guid: dpapi::preflight(&store)?,
+    })
+}
+
+fn enrollment_for(
+    section: &ProfileConfig,
+    identity: &Identity,
+    guid: Option<&DistroGuid>,
+) -> Result<Enrollment, ApiError> {
+    let instance = section
+        .instance
+        .as_deref()
+        .ok_or_else(|| ApiError::InvalidInput("the profile has no instance".into()))?;
+    Enrollment::new(
+        &Facts {
+            instance,
+            auth_type: auth_type_of(section)?,
+            username: section.username.as_deref(),
+            client_id: section.client_id.as_deref(),
+        },
+        identity,
+        guid,
+    )
+}
+
+/// Refuses to create a profile whose name starts with `-`: every command
+/// that takes a profile name would read it as an option. A profile that
+/// already has such a name stays usable through `--profile=<name>`.
+pub fn refuse_new_option_like_name(profile: &str) -> Result<(), ApiError> {
+    if profile.starts_with('-') && load_pair()?.file.section(profile).is_none() {
+        return Err(ApiError::InvalidInput(format!(
+            "a new profile name cannot start with '-' ('{profile}'), which commands would read as an option; choose one that starts with a letter, digit or '_'"
+        )));
+    }
+    Ok(())
+}
+
+/// Saves a sign-in (or a credential-less draft) for a profile.
+pub fn sign_in(request: SignIn<'_>, preflight: Option<&Preflight>) -> Result<(), ApiError> {
+    validate_profile_name(request.profile)?;
+    match request.target {
+        Target::Dpapi => {
+            let preflight = preflight.expect("a DPAPI sign-in runs the preflight first");
+            let credential = request
+                .credential
+                .expect("a DPAPI sign-in carries a credential");
+            let bytes = credential_bytes(credential)?;
+            let store = open_store()?;
+            let enrollment = enrollment_for(
+                &request.section,
+                &Identity::of(&store),
+                preflight.guid.as_ref(),
+            )?;
+            let binding = enrollment.binding(request.profile)?;
+            let mut held = Held::acquire(request.profile, Some(&binding))?;
+            dpapi_sign_in(&mut held, &request, &enrollment, &binding, &bytes)
+        }
+        Target::Draft => save_draft(request.profile, request.section).map(|_| ()),
+        _ => {
+            let mut held = Held::acquire(request.profile, None)?;
+            replace(&mut held, &request)
+        }
+    }
+}
+
+/// What saving a credential-less draft did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Draft {
+    Saved,
+    /// The profile already has a sign-in, which is kept; nothing changed.
+    KeptSignIn,
+}
+
+/// Saves a credential-less draft for a profile (an OAuth setup awaiting its
+/// client ID), unless the profile already has a sign-in: a draft carries no
+/// credential, so saving it over one would only lose it.
+pub fn save_draft(profile: &str, section: ProfileConfig) -> Result<Draft, ApiError> {
+    validate_profile_name(profile)?;
+    let mut held = Held::acquire(profile, None)?;
+    let signed_in = !matches!(held.prior(profile), Prior::Absent)
+        || held.pair.file.section(profile).is_some_and(|section| {
+            section.holds_plaintext()
+                || matches!(
+                    section.credential_store.as_deref(),
+                    Some("keyring") | Some("dpapi")
+                )
+        });
+    if signed_in {
+        return Ok(Draft::KeptSignIn);
+    }
+    replace(
+        &mut held,
+        &SignIn {
+            profile,
+            section,
+            credential: None,
+            target: Target::Draft,
+        },
+    )?;
+    Ok(Draft::Saved)
+}
+
+fn restore(held: &Held, previous: &RawConfig) -> Result<(), ApiError> {
+    save_file(previous, &held.lock).map(warn_unconfirmed)
+}
+
+fn dpapi_sign_in(
+    held: &mut Held,
+    request: &SignIn<'_>,
+    enrollment: &Enrollment,
+    binding: &Binding,
+    bytes: &[u8],
+) -> Result<(), ApiError> {
+    let profile = request.profile;
+    let previous = held.pair.file.clone();
+    let prior = held.prior(profile);
+    let old_binding = match &prior {
+        Prior::Own(_, old) => Some((**old).clone()),
+        _ => None,
+    };
+    let same = old_binding.as_ref() == Some(binding);
+    let different = old_binding.is_some() && !same;
+    if matches!(prior, Prior::Unreadable) {
+        warn(&format!(
+            "the enrollment record for {profile} was unreadable and is replaced"
+        ));
+    }
+
+    match held.put(binding, bytes) {
+        Ok(()) => {}
+        Err(Put::Failed(error)) => return Err(error),
+        Err(Put::Unknown(detail)) => {
+            if same {
+                return Err(ApiError::Other(format!(
+                    "the saved sign-in may have been replaced ({detail}); run `servicenow auth verify`"
+                )));
+            }
+            if let Err(error) = held.delete(binding) {
+                note(&format!("the new entry could not be removed: {error}"));
+            }
+            return Err(ApiError::Other(format!(
+                "sign-in outcome unknown: {detail}; run `servicenow auth verify`"
+            )));
+        }
+    }
+
+    let discard_new = |held: &mut Held| {
+        if !same && let Err(error) = held.delete(binding) {
+            warn(&entry_left(&error));
+        }
+    };
+
+    let mut section = request.section.clone();
+    section.credential_store = Some("dpapi".into());
+    let mut file = previous.clone();
+    file.set_section(profile, section);
+    file.active_profile = Some(profile.into());
+    match save_file(&file, &held.lock) {
+        Ok(commit) => warn_unconfirmed(commit),
+        Err(error) if same => {
+            return Err(ApiError::Other(format!(
+                "signed in; the profile settings could not be saved: {error}"
+            )));
+        }
+        Err(error) => {
+            discard_new(held);
+            return Err(error);
+        }
+    }
+
+    if !same {
+        let mut records = held.pair.records.clone();
+        records.set(profile, enrollment)?;
+        match records.save(&held.lock) {
+            Ok(Commit::Confirmed) => {
+                if let Some(old) = &old_binding
+                    && let Err(error) = held.delete(old)
+                {
+                    warn(&entry_left(&error));
+                }
+            }
+            Ok(Commit::NotConfirmed) => {
+                warn_unconfirmed(Commit::NotConfirmed);
+                if different {
+                    warn(
+                        "the previous sign-in's encrypted entry was kept because the new enrollment record is not confirmed on disk; it stays in the DPAPI store, inside the at-rest guarantee",
+                    );
+                }
+            }
+            Err(error) => {
+                discard_new(held);
+                return Err(match restore(held, &previous) {
+                    Ok(()) => ApiError::Other(format!("sign-in failed: {error}")),
+                    Err(_) if different => ApiError::Other(
+                        "sign-in failed; the old sign-in remains but no longer matches the profile; run auth login again"
+                            .into(),
+                    ),
+                    Err(restore_error) => ApiError::Other(format!(
+                        "sign-in failed; the previous sign-in could not be restored: {restore_error}"
+                    )),
+                });
+            }
+        }
+    }
+
+    if previous
+        .section(profile)
+        .and_then(|section| section.credential_store.as_deref())
+        == Some("keyring")
+        && let Err(error) = credentials::delete(profile)
+    {
+        warn(&format!(
+            "the previous keyring entry could not be removed: {error}"
+        ));
+    }
+    Ok(())
+}
+
+/// Undoes a keyring sign-in whose config write failed: restores the entry
+/// the config still points at, or removes the new one when there was none.
+fn undo_keyring(profile: &str, kept: Option<Result<StoredCredential, ApiError>>) {
+    let undone = match kept {
+        Some(Ok(previous)) => credentials::store(profile, &previous),
+        Some(Err(error)) => {
+            warn(&format!(
+                "the previous keyring entry could not be read ({error}); the new sign-in stays in the keychain"
+            ));
+            return;
+        }
+        None => credentials::delete(profile).map(|_| ()),
+    };
+    if let Err(error) = undone {
+        warn(&format!("the keyring entry could not be restored: {error}"));
+    }
+}
+
+/// A sign-in to the keyring or the config file, or a draft: the backend
+/// switch order (config, record, entry).
+fn replace(held: &mut Held, request: &SignIn<'_>) -> Result<(), ApiError> {
+    let profile = request.profile;
+    let previous = held.pair.file.clone();
+    let prior = held.prior(profile);
+    let prev_marker = previous
+        .section(profile)
+        .and_then(|section| section.credential_store.clone());
+    let credential = request.credential;
+    // The keyring entry the unchanged config still points at, restored if
+    // the config write below fails.
+    let kept = (request.target == Target::Keyring && prev_marker.as_deref() == Some("keyring"))
+        .then(|| credentials::load(profile));
+    if request.target == Target::Keyring {
+        credentials::store(
+            profile,
+            credential.expect("a keyring sign-in carries a credential"),
+        )?;
+    }
+    let mut section = request.section.clone();
+    match request.target {
+        Target::Keyring => section.credential_store = Some("keyring".into()),
+        Target::Plaintext => {
+            section.credential_store = Some("plaintext".into());
+            section.credential = credential.cloned();
+        }
+        Target::Dpapi | Target::Draft => {}
+    }
+    let mut file = previous.clone();
+    file.set_section(profile, section.clone());
+    file.active_profile = Some(profile.into());
+    let has_record = !matches!(prior, Prior::Absent);
+    let commit = match save_file(&file, &held.lock) {
+        Ok(commit) => commit,
+        Err(error) => {
+            if request.target == Target::Keyring {
+                undo_keyring(profile, kept);
+            }
+            return Err(if has_record {
+                ApiError::Other(format!(
+                    "the switch failed: {error}; the previous sign-in is unchanged"
+                ))
+            } else {
+                error
+            });
+        }
+    };
+    let mut entry_removable = true;
+    if has_record {
+        if commit == Commit::NotConfirmed {
+            return Err(ApiError::Other(
+                "the configuration change is not confirmed on disk; run the command again".into(),
+            ));
+        }
+        if matches!(prior, Prior::Unreadable) {
+            warn(&format!(
+                "the enrollment record for {profile} was unreadable and is replaced"
+            ));
+        }
+        let mut records = held.pair.records.clone();
+        records.remove(profile);
+        match records.save(&held.lock) {
+            Ok(Commit::Confirmed) => {}
+            Ok(Commit::NotConfirmed) => {
+                entry_removable = false;
+                warn(
+                    "the previous sign-in's encrypted entry was kept because the record removal is not confirmed on disk",
+                );
+            }
+            Err(error) => {
+                let same_fields = match &prior {
+                    Prior::Own(record, _) => record
+                        .check_effective(
+                            profile,
+                            section.instance.as_deref().unwrap_or_default(),
+                            auth_type_of(&section)?,
+                            section.username.as_deref(),
+                            section.client_id.as_deref(),
+                        )
+                        .is_ok(),
+                    _ => false,
+                };
+                return Err(ApiError::Other(if same_fields {
+                    format!(
+                        "the previous sign-in record could not be removed: {error}; run the command again"
+                    )
+                } else {
+                    format!(
+                        "the previous sign-in record could not be removed: {error}; the profile refuses use until you run the command again"
+                    )
+                }));
+            }
+        }
+    } else {
+        warn_unconfirmed(commit);
+    }
+    match &prior {
+        Prior::Own(_, binding) if entry_removable => {
+            if let Err(error) = held.delete(binding) {
+                warn(&entry_left(&error));
+            }
+        }
+        Prior::Foreign(record) => warn(&format!(
+            "the sign-in from {} was detached; its encrypted entry remains there",
+            record.owner()
+        )),
+        _ => {}
+    }
+    if prev_marker.as_deref() == Some("keyring")
+        && request.target != Target::Keyring
+        && let Err(error) = credentials::delete(profile)
+    {
+        warn(&format!(
+            "the previous keyring entry could not be removed: {error}"
+        ));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Logout and removal
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Retire {
+    Logout,
+    Remove,
+}
+
+pub struct Retired {
+    /// Whether a stored credential, record or profile was removed.
+    pub removed: bool,
+    /// Plaintext copies of the profile's credential that remain.
+    pub remaining: Vec<PathBuf>,
+}
+
+/// Logs a profile out, or removes it, together with its stored credential.
+pub fn retire(profile: &str, how: Retire) -> Result<Retired, ApiError> {
+    validate_profile_name(profile)?;
+    let mut held = Held::acquire(profile, None)?;
+    let prior = held.prior(profile);
+    let section = held.pair.file.section(profile).cloned();
+    if section.is_none() && matches!(prior, Prior::Absent) {
+        return Err(ApiError::NotFound(format!("config profile '{profile}'")));
+    }
+    let marker = section
+        .as_ref()
+        .and_then(|section| section.credential_store.clone());
+    let known = matches!(
+        marker.as_deref(),
+        None | Some("keyring" | "file" | "plaintext" | "dpapi")
+    );
+    // With a record the record decides; the marker matters only without one.
+    if !known && matches!(prior, Prior::Absent) {
+        let marker = marker.as_deref().unwrap_or_default();
+        match how {
+            Retire::Logout => return Err(unknown_marker(profile, marker)),
+            Retire::Remove => warn(&format!(
+                "profile {profile} used the unknown credential store `{marker}`; anything it holds there was left in place"
+            )),
+        }
+    }
+
+    let mut removed = false;
+    match &prior {
+        Prior::Own(_, binding) => match held.delete(binding) {
+            Ok(Removal::Deleted) => removed = true,
+            Ok(Removal::Missing) => {}
+            Err(error) => warn(&entry_left(&error)),
+        },
+        Prior::Foreign(record) => warn(&format!(
+            "the sign-in from {} was detached; its encrypted entry remains there",
+            record.owner()
+        )),
+        Prior::Unreadable => warn(&format!(
+            "the enrollment record for {profile} was unreadable and is removed"
+        )),
+        Prior::Absent => {}
+    }
+    if marker.as_deref() == Some("keyring") {
+        removed |= credentials::delete(profile)?;
+    } else if (!matches!(prior, Prior::Absent) || marker.as_deref() == Some("dpapi"))
+        && credentials::available().is_ok()
+    {
+        match credentials::delete(profile) {
+            Ok(stray) => removed |= stray,
+            Err(error) => warn(&format!(
+                "a keyring entry for {profile} may remain in the OS keychain ({error})"
+            )),
+        }
+    }
+
+    let mut file = held.pair.file.clone();
+    let mut changed = false;
+    let mut commit = Commit::Confirmed;
+    if let Some(section) = &section {
+        match how {
+            Retire::Logout => {
+                let plaintext = section.holds_plaintext();
+                if marker.is_some() || plaintext {
+                    let target = section_mut(&mut file, profile)?;
+                    target.clear_plaintext();
+                    target.credential_store = None;
+                    changed = true;
+                    removed |= plaintext;
+                }
+            }
+            Retire::Remove => {
+                file.remove_section(profile);
+                changed = true;
+                removed = true;
+            }
+        }
+    }
+    if changed {
+        commit = save_file(&file, &held.lock)?;
+    }
+    if !matches!(prior, Prior::Absent) {
+        if commit == Commit::NotConfirmed {
+            return Err(ApiError::Other(
+                "the configuration change is not confirmed on disk; run the command again".into(),
+            ));
+        }
+        let mut records = held.pair.records.clone();
+        records.remove(profile);
+        match records.save(&held.lock) {
+            Ok(commit) => warn_unconfirmed(commit),
+            Err(error) => {
+                return Err(ApiError::Other(format!(
+                    "the profile's enrollment record could not be removed: {error}; run the command again"
+                )));
+            }
+        }
+        removed = true;
+    } else {
+        warn_unconfirmed(commit);
+    }
+    removed |= remove_leftovers(profile);
+    // A retirement that skipped the config write still clears old staged
+    // copies; one that could not be removed is reported below.
+    let _ = dpapi_store::durable::remove_stale_staged(&config_path());
+    let remaining = locations(profile, &file);
+    Ok(Retired { removed, remaining })
+}
+
+// ---------------------------------------------------------------------------
+// Plaintext copies
+// ---------------------------------------------------------------------------
+
+/// Every place a plaintext copy of the profile's credential may remain: the
+/// config file while it holds one, staged copies of it, and leftover
+/// temporary files that parse as a configuration holding one.
+pub(crate) fn locations(profile: &str, file: &RawConfig) -> Vec<PathBuf> {
+    let path = config_path();
+    let mut found = Vec::new();
+    if file
+        .section(profile)
+        .is_some_and(ProfileConfig::holds_plaintext)
+    {
+        found.push(path.clone());
+    }
+    if let Ok(staged) = dpapi_store::durable::staged_copies(&path) {
+        found.extend(staged);
+    }
+    found.extend(leftovers(profile));
+    found
+}
+
+/// Whether `name` is a `tempfile::NamedTempFile` name with the default
+/// prefix: `.tmp` followed by six alphanumerics.
+fn is_named_temp(name: &str) -> bool {
+    name.strip_prefix(".tmp")
+        .is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Temporary files left in the config directory by an interrupted earlier
+/// writer that parse as a configuration holding the profile's plaintext.
+fn leftovers(profile: &str) -> Vec<PathBuf> {
+    let path = config_path();
+    let Some(dir) = path.parent() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| is_named_temp(&entry.file_name().to_string_lossy()))
+        .map(|entry| entry.path())
+        .filter(|path| {
+            std::fs::read_to_string(path)
+                .ok()
+                .and_then(|content| toml::from_str::<RawConfig>(&content).ok())
+                .is_some_and(|raw| {
+                    raw.section(profile)
+                        .is_some_and(ProfileConfig::holds_plaintext)
+                })
+        })
+        .collect()
+}
+
+/// Removes the leftover temporary files holding the profile's plaintext.
+/// Returns whether any was removed; one that could not be removed stays
+/// in the reported locations.
+fn remove_leftovers(profile: &str) -> bool {
+    let mut removed = false;
+    for path in leftovers(profile) {
+        match std::fs::remove_file(&path) {
+            Ok(()) => removed = true,
+            Err(error) => warn(&format!(
+                "a leftover copy of the configuration could not be removed: {} ({error})",
+                path.display()
+            )),
+        }
+    }
+    removed
+}
+
+/// The credential a legacy inline `password` or `token` field stands for.
+fn legacy_credential(auth_type: AuthType, secret: String) -> Option<StoredCredential> {
+    match auth_type {
+        AuthType::Basic => Some(StoredCredential::Basic { password: secret }),
+        AuthType::Bearer => Some(StoredCredential::Bearer {
+            access_token: secret,
+        }),
+        AuthType::OAuth => Some(StoredCredential::OAuth {
+            access_token: secret,
+            refresh_token: None,
+            expires_at: None,
+            client_secret: None,
+        }),
+        AuthType::Browser => None,
+    }
+}
+
+/// Whether a plaintext copy holds no secret the user set that the store
+/// lacks. A password, a bearer token and an OAuth client secret change only
+/// when the user changes them, so a different value is a newer secret.
+/// OAuth tokens and session cookies are rotated by the tool into the store,
+/// so the plaintext copy of those is older by design.
+fn superseded_by(plain: &StoredCredential, stored: &StoredCredential) -> bool {
+    match (plain, stored) {
+        (
+            StoredCredential::Basic { password: plain },
+            StoredCredential::Basic { password: stored },
+        )
+        | (
+            StoredCredential::Bearer {
+                access_token: plain,
+            },
+            StoredCredential::Bearer {
+                access_token: stored,
+            },
+        ) => plain == stored,
+        (
+            StoredCredential::OAuth {
+                client_secret: plain,
+                ..
+            },
+            StoredCredential::OAuth {
+                client_secret: stored,
+                ..
+            },
+        ) => plain.is_none() || plain == stored,
+        (StoredCredential::Browser { .. }, StoredCredential::Browser { .. }) => true,
+        _ => false,
+    }
+}
+
+/// Refuses a profile the configuration file has no section for.
+fn require_section(profile: &str) -> Result<(), ApiError> {
+    validate_profile_name(profile)?;
+    match load_pair()?.file.section(profile) {
+        Some(_) => Ok(()),
+        None => Err(ApiError::NotFound(format!("config profile '{profile}'"))),
+    }
+}
+
+/// What `auth forget-plaintext` did.
+pub struct Forgotten {
+    /// Whether a plaintext copy was removed from the file or a leftover.
+    pub removed: bool,
+    /// Plaintext copies that remain on disk.
+    pub remaining: Vec<PathBuf>,
+    /// Whether the rewritten config file is confirmed on disk.
+    pub confirmed: bool,
+}
+
+/// Removes the inline credential after confirming the store holds the sign-in.
+pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
+    require_section(profile)?;
+    let mut held = Held::acquire(profile, None)?;
+    let (record, binding) = match held.prior(profile) {
+        Prior::Own(record, binding) => (record, binding),
+        Prior::Foreign(record) => {
+            return Err(ApiError::InvalidInput(format!(
+                "the sign-in for {profile} belongs to {}; run this where it was made",
+                record.owner()
+            )));
+        }
+        Prior::Absent | Prior::Unreadable => {
+            let by_choice =
+                held.pair.file.section(profile).is_some_and(|section| {
+                    section.credential_store.as_deref() == Some("plaintext")
+                });
+            let state = if by_choice {
+                "keeps its credential in plaintext by choice and is not enrolled in the DPAPI store"
+            } else {
+                "is not enrolled in the DPAPI store"
+            };
+            let next = if !dpapi::is_dpapi_platform() {
+                format!(
+                    "the DPAPI store is only on Windows and WSL, so run `servicenow auth login {profile}` to store the credential in the OS keychain"
+                )
+            } else if by_choice {
+                format!("run {}", dpapi_login_advice(profile))
+            } else {
+                format!(
+                    "run `servicenow auth migrate --profile {profile}` or `servicenow auth login {profile}` first"
+                )
+            };
+            return Err(ApiError::InvalidInput(format!(
+                "profile {profile} {state}; {next}"
+            )));
+        }
+    };
+    let stored = match held.read(&binding).map_err(|e| store_error(&e))? {
+        Lookup::Missing => return Err(not_signed_in(profile)),
+        Lookup::Found { secret, .. } => parse_credential(&secret)?,
+    };
+    if kind_of(&stored) != record.kind {
+        return Err(ApiError::InvalidInput(format!(
+            "the stored sign-in for {profile} is a {} sign-in but the record says {}; run `servicenow auth login {profile}`",
+            kind_of(&stored),
+            record.kind
+        )));
+    }
+    let section = held
+        .pair
+        .file
+        .section(profile)
+        .ok_or_else(|| ApiError::NotFound(format!("config profile '{profile}'")))?
+        .trimmed();
+    let auth_type = auth_type_of(&section)?;
+    let plaintext = section
+        .legacy_secret(auth_type)
+        .and_then(|secret| legacy_credential(auth_type, secret))
+        .into_iter()
+        .chain(section.credential.clone());
+    for plain in plaintext {
+        if !superseded_by(&plain, &stored) {
+            return Err(ApiError::InvalidInput(format!(
+                "the plaintext credential of {profile} differs from the one in the DPAPI store, so it is kept; to store it, run `servicenow auth login {profile} --credential-store dpapi`"
+            )));
+        }
+    }
+    let mut file = held.pair.file.clone();
+    let section = section_mut(&mut file, profile)?;
+    let (in_file, kept) = section.clear_superseded(auth_type);
+    section.credential_store = Some("dpapi".into());
+    for field in &kept {
+        warn(&format!(
+            "profile {profile} also keeps a `{field}` field that its {} sign-in does not use, so nothing checked it against the DPAPI store and it stays in the config; delete it by hand if you no longer need it",
+            auth_type.as_str()
+        ));
+    }
+    let commit = save_file(&file, &held.lock)?;
+    warn_unconfirmed(commit);
+    if commit == Commit::NotConfirmed {
+        // A second run finds nothing to remove and rewrites the same file,
+        // which confirms it.
+        warn(&format!(
+            "run `servicenow auth forget-plaintext --profile {profile}` again to confirm the removal"
+        ));
+    }
+    let in_leftovers = remove_leftovers(profile);
+    Ok(Forgotten {
+        removed: in_file || in_leftovers,
+        remaining: locations(profile, &file),
+        confirmed: commit == Commit::Confirmed,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Verification
+// ---------------------------------------------------------------------------
+
+pub struct Verified {
+    pub profile: String,
+    pub backend: String,
+    pub credential: StoredCredential,
+    pub instance: String,
+    pub username: Option<String>,
+    pub auth_type: AuthType,
+}
+
+/// The refusal for a profile whose secret is a legacy inline `password` or
+/// `token` field, which is not a stored sign-in to verify.
+fn legacy_unverifiable(profile: &str) -> ApiError {
+    let next = if dpapi::is_dpapi_platform() {
+        format!("run `servicenow auth migrate --profile {profile}` to move it to the DPAPI store")
+    } else {
+        format!("run `servicenow auth login {profile}` to store it in the OS keychain")
+    };
+    ApiError::InvalidInput(format!(
+        "profile {profile} keeps a legacy plaintext credential in the config file (legacy-config), which is not a stored sign-in to verify; {next}"
+    ))
+}
+
+/// Reads the profile's own stored credential, ignoring environment secrets,
+/// overrides and legacy fields, and checks it parses, has the profile's kind
+/// and belongs to the recorded binding.
+pub fn verify(profile: &str) -> Result<Verified, ApiError> {
+    validate_profile_name(profile)?;
+    let pair = load_pair()?;
+    let section = pair
+        .file
+        .section(profile)
+        .ok_or_else(|| ApiError::NotFound(format!("config profile '{profile}'")))?
+        .trimmed();
+    // A stored sign-in is bound to the profile's own instance, so one that
+    // records none has nothing to verify against.
+    let Some(instance) = section.instance.clone() else {
+        return Err(ApiError::InvalidInput(format!(
+            "profile {profile} records no instance; run `{}` to sign in",
+            sign_in_command(profile, &section, section.credential_store.as_deref())?
+        )));
+    };
+    let auth_type = auth_type_of(&section)?;
+    let username = section.username.clone();
+    let client_id = section.client_id.clone();
+    let (credential, backend) = match pair.records.state(profile) {
+        RecordState::Valid(record) => {
+            let (credential, _, _) = read_enrolled(
+                profile,
+                &record,
+                &instance,
+                auth_type,
+                username.as_deref(),
+                client_id.as_deref(),
+            )?;
+            (credential, record.backend.clone())
+        }
+        RecordState::Unreadable(reason) => {
+            return Err(ApiError::InvalidInput(format!(
+                "the enrollment record for {profile} is unreadable ({reason}); run `servicenow auth login {profile}`"
+            )));
+        }
+        RecordState::Absent => match section.credential_store.as_deref() {
+            Some("keyring") => (credentials::load(profile)?, "os-keychain".to_string()),
+            Some("file" | "plaintext") => (
+                section
+                    .credential
+                    .clone()
+                    .ok_or_else(|| not_signed_in(profile))?,
+                "config-file".to_string(),
+            ),
+            Some("dpapi") => return Err(not_signed_in(profile)),
+            Some(other) => return Err(unknown_marker(profile, other)),
+            None if section.legacy_secret(auth_type).is_some() => {
+                return Err(legacy_unverifiable(profile));
+            }
+            None => return Err(not_signed_in(profile)),
+        },
+    };
+    if kind_of(&credential) != auth_type.as_str() {
+        return Err(ApiError::InvalidInput(format!(
+            "the stored sign-in for {profile} is a {} sign-in but the profile uses {}; run `servicenow auth login {profile}`",
+            kind_of(&credential),
+            auth_type.as_str()
+        )));
+    }
+    Ok(Verified {
+        profile: profile.into(),
+        backend,
+        credential,
+        instance,
+        username,
+        auth_type,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Migration
+// ---------------------------------------------------------------------------
+
+/// Details a `LegacySource` cannot pass through the crate's error type.
+#[derive(Default)]
+struct Details {
+    missing: Option<&'static str>,
+    error: Option<ApiError>,
+}
+
+struct ConfigSource<'a> {
+    profile: &'a str,
+    identity: &'a Identity,
+    guid: Option<&'a DistroGuid>,
+    details: &'a RefCell<Details>,
+}
+
+struct ConfigSession<'a> {
+    source: &'a ConfigSource<'a>,
+    lock: ConfigLock,
+}
+
+impl ConfigSource<'_> {
+    /// The binding and legacy credential a pair yields, or why there is none.
+    fn candidate(&self, pair: &Pair) -> Result<Option<(Binding, StoredCredential)>, ApiError> {
+        if !matches!(pair.records.state(self.profile), RecordState::Absent) {
+            return Ok(None);
+        }
+        let Some(section) = pair.file.section(self.profile).map(ProfileConfig::trimmed) else {
+            return Ok(None);
+        };
+        let section = &section;
+        let auth_type = auth_type_of(section)?;
+        let credential = if let Some(secret) = section.legacy_secret(auth_type) {
+            legacy_credential(auth_type, secret)
+        } else if section.credential_store.as_deref() == Some("file") {
+            section.credential.clone()
+        } else {
+            None
+        };
+        let Some(credential) = credential else {
+            return Ok(None);
+        };
+        let missing = if section.instance.is_none() {
+            Some("instance")
+        } else if matches!(auth_type, AuthType::Basic) && section.username.is_none() {
+            Some("username")
+        } else if matches!(auth_type, AuthType::OAuth) && section.client_id.is_none() {
+            Some("client_id")
+        } else {
+            None
+        };
+        if let Some(field) = missing {
+            self.details.borrow_mut().missing = Some(field);
+            return Ok(None);
+        }
+        if kind_of(&credential) != auth_type.as_str() {
+            return Err(ApiError::InvalidInput(format!(
+                "the saved credential of profile {} is not a {} credential; run `servicenow auth login {}`",
+                self.profile,
+                auth_type.as_str(),
+                self.profile
+            )));
+        }
+        let enrollment = enrollment_for(section, self.identity, self.guid)?;
+        Ok(Some((enrollment.binding(self.profile)?, credential)))
+    }
+
+    fn fail(&self, error: ApiError, kind: ErrorKind) -> Error {
+        let detail = error.to_string();
+        self.details.borrow_mut().error = Some(error);
+        Error::new(kind, detail)
+    }
+}
+
+impl dpapi_store::LegacySource for ConfigSource<'_> {
+    fn lock(
+        &mut self,
+        wait: Duration,
+    ) -> dpapi_store::Result<Box<dyn dpapi_store::SourceSession + '_>> {
+        let source: &ConfigSource<'_> = self;
+        match ConfigLock::acquire_within(wait.min(Duration::from_secs(10))) {
+            Ok(lock) => Ok(Box::new(ConfigSession { source, lock })),
+            Err(error) => {
+                let kind = if is_lock_timeout(&error) {
+                    ErrorKind::LockTimeout
+                } else {
+                    ErrorKind::Io
+                };
+                Err(source.fail(error, kind))
+            }
+        }
+    }
+
+    fn location(&self) -> Vec<PathBuf> {
+        vec![config_path()]
+    }
+}
+
+impl dpapi_store::SourceSession for ConfigSession<'_> {
+    fn read(&mut self) -> dpapi_store::Result<Option<Snapshot>> {
+        let source = self.source;
+        let pair = load_pair_locked(&self.lock).map_err(|e| source.fail(e, ErrorKind::Io))?;
+        let candidate = source
+            .candidate(&pair)
+            .map_err(|e| source.fail(e, ErrorKind::Io))?;
+        let Some((binding, credential)) = candidate else {
+            return Ok(None);
+        };
+        let bytes =
+            credential_bytes(&credential).map_err(|e| source.fail(e, ErrorKind::TooLarge))?;
+        Ok(Some(Snapshot {
+            secret: bytes,
+            binding,
+            eligible: true,
+        }))
+    }
+
+    fn commit(&mut self, _snapshot: &Snapshot, binding: &Binding) -> dpapi_store::Result<Commit> {
+        let source = self.source;
+        let mut records = Records::load().map_err(|e| source.fail(e, ErrorKind::Io))?;
+        records
+            .set(source.profile, &Enrollment::from_binding(binding))
+            .map_err(|e| source.fail(e, ErrorKind::Io))?;
+        records
+            .save(&self.lock)
+            .map_err(|e| source.fail(e, ErrorKind::Io))
+    }
+}
+
+/// The warning for an entry delete that failed. With an unknown outcome the
+/// delete may have been applied, so the entry only may remain.
+fn entry_left(error: &Error) -> String {
+    let verb = if error.kind() == ErrorKind::OutcomeUnknown {
+        "may remain"
+    } else {
+        "remains"
+    };
+    format!("an encrypted entry {verb} in the DPAPI store, inside the at-rest guarantee ({error})")
+}
+
+/// The command that moves a profile's credential into the DPAPI store by
+/// signing in again, for a terminal or a pipe.
+pub fn dpapi_login_advice(profile: &str) -> String {
+    format!(
+        "`servicenow auth login {profile} --credential-store dpapi` to move it to the DPAPI store (add `--secret-stdin` to pipe the secret when not at a terminal)"
+    )
+}
+
+/// Whether `profile` keeps its credential in the config file by choice (the
+/// `plaintext` store), which migration leaves alone.
+pub fn keeps_plaintext(profile: &str) -> Result<bool, ApiError> {
+    Ok(load_pair()?.file.section(profile).is_some_and(|section| {
+        section.credential_store.as_deref() == Some("plaintext") && section.credential.is_some()
+    }))
+}
+
+/// How a migration ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Migrated {
+    /// The credential is now enrolled; plaintext copies remain at `remaining`.
+    Done { remaining: Vec<PathBuf> },
+    /// The enrollment record is written but not confirmed on disk; plaintext
+    /// copies remain at `remaining`.
+    NotConfirmed { remaining: Vec<PathBuf> },
+    /// Nothing was left to move. `enrolled` says whether the profile has a
+    /// valid enrollment record of this Windows user, which `forget-plaintext`
+    /// needs before it removes a remaining plaintext copy.
+    NothingToMigrate { enrolled: bool },
+    /// The profile records no `field`, so it cannot be enrolled by migration.
+    Incomplete(&'static str),
+}
+
+/// The advice printed after a successful migration.
+pub fn migration_advice(profile: &str, remaining: &[PathBuf]) -> String {
+    let places = remaining
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "this secret is now in the Windows DPAPI store. A plaintext copy remains in {places}; run `servicenow auth verify --profile {profile}`, then run `servicenow auth forget-plaintext --profile {profile}`. Older backups may still hold it, so rotate it."
+    )
+}
+
+/// The advice printed when the enrollment record is saved but not confirmed
+/// on disk. Running the migration again finds the record and does nothing, so
+/// the advice is to check the entry; the plaintext copies stay until then.
+pub fn unconfirmed_migration_advice(profile: &str, remaining: &[PathBuf]) -> String {
+    format!(
+        "the enrollment record is saved but not confirmed on disk; a power loss now could undo the migration. {}",
+        migration_advice(profile, remaining)
+    )
+}
+
+/// The places a plaintext copy of `profile`'s credential remains, read from
+/// the config file and the leftovers on disk now.
+pub fn plaintext_locations(profile: &str) -> Result<Vec<PathBuf>, ApiError> {
+    Ok(locations(profile, &load_pair()?.file))
+}
+
+fn migration_error(error: &Error, details: &RefCell<Details>) -> ApiError {
+    if let Some(detail) = details.borrow_mut().error.take() {
+        return detail;
+    }
+    store_error(error)
+}
+
+/// Moves a profile's legacy plaintext credential into the DPAPI store.
+pub fn migrate(profile: &str) -> Result<Migrated, ApiError> {
+    validate_profile_name(profile)?;
+    let store = open_store()?;
+    let guid = dpapi::preflight(&store)?;
+    let identity = Identity::of(&store);
+    let details = RefCell::new(Details::default());
+    let make = || ConfigSource {
+        profile,
+        identity: &identity,
+        guid: guid.as_ref(),
+        details: &details,
+    };
+    let selector = make();
+    let mut source = make();
+    let outcome = store
+        .migrate_profile(&mut source, Duration::from_secs(90), || {
+            let pair = load_pair().map_err(|e| source_fail(&details, e))?;
+            selector
+                .candidate(&pair)
+                .map(|found| found.map(|(binding, _)| binding))
+                .map_err(|e| source_fail(&details, e))
+        })
+        .map_err(|error| migration_error(&error, &details))?;
+    match outcome {
+        Migration::Migrated(Commit::Confirmed) | Migration::AlreadyPresent(Commit::Confirmed) => {
+            let remaining = locations(profile, &load_pair()?.file);
+            Ok(Migrated::Done { remaining })
+        }
+        Migration::Migrated(Commit::NotConfirmed)
+        | Migration::AlreadyPresent(Commit::NotConfirmed) => {
+            let remaining = locations(profile, &load_pair()?.file);
+            Ok(Migrated::NotConfirmed { remaining })
+        }
+        Migration::Conflict => Err(ApiError::Other(format!(
+            "the DPAPI store already holds a different credential for {profile}; run `servicenow auth login {profile}`"
+        ))),
+        Migration::NothingToMigrate => Ok(match details.borrow().missing {
+            Some(field) => Migrated::Incomplete(field),
+            None => Migrated::NothingToMigrate {
+                enrolled: matches!(
+                    prior_of(profile, &load_pair()?, Some(&identity)),
+                    Prior::Own(..)
+                ),
+            },
+        }),
+        Migration::BindingChanged => Err(ApiError::Other(
+            "the profile changed during migration; retry in a moment".into(),
+        )),
+        Migration::Interrupted(reason) => Err(ApiError::Other(format!(
+            "migration was interrupted ({reason}); retry in a moment"
+        ))),
+    }
+}
+
+fn source_fail(details: &RefCell<Details>, error: ApiError) -> Error {
+    let detail = error.to_string();
+    details.borrow_mut().error = Some(error);
+    Error::new(ErrorKind::Io, detail)
+}
+
+/// The migration the first credential load on a DPAPI platform runs. Returns
+/// whether the command should reload the profile.
+pub fn migrate_automatically(profile: &str) -> Result<bool, ApiError> {
+    match migrate(profile)? {
+        Migrated::Done { remaining } => {
+            eprintln!("{}", migration_advice(profile, &remaining));
+            Ok(true)
+        }
+        Migrated::NotConfirmed { remaining } => {
+            eprintln!("{}", unconfirmed_migration_advice(profile, &remaining));
+            Ok(true)
+        }
+        Migrated::NothingToMigrate { .. } => Ok(true),
+        Migrated::Incomplete(field) => {
+            note(&format!(
+                "profile {profile} records no {field}; continuing with its saved credential"
+            ));
+            Ok(false)
+        }
+    }
+}
+
+/// The `auth login` command that signs `profile` in again with the values
+/// its section records, with a placeholder for each binding field it lacks.
+/// It names every setting the login writes, so running it keeps them, and
+/// `store` when it is one `--credential-store` accepts (not the legacy
+/// `file` marker, whose credential the login moves to the default store).
+fn sign_in_command(
+    profile: &str,
+    section: &ProfileConfig,
+    store: Option<&str>,
+) -> Result<String, ApiError> {
+    let auth_type = auth_type_of(section)?;
+    let value = |saved: &Option<String>, placeholder: &str| {
+        saved
+            .as_deref()
+            .map_or_else(|| placeholder.to_owned(), shell_word)
+    };
+    let mut command = format!(
+        "servicenow {} --instance={} --method={}",
+        // A name starting with `-` would read as an option in the
+        // positional slot, so it goes in the global option instead.
+        if profile.starts_with('-') {
+            format!("--profile={} auth login", shell_word(profile))
+        } else {
+            format!("auth login {}", shell_word(profile))
+        },
+        // An instance `auth login` would reject (one carrying credentials,
+        // say) is never echoed: the placeholder stands in for it.
+        section
+            .instance
+            .as_deref()
+            .and_then(|instance| normalize_instance(instance).ok())
+            .map_or_else(|| "<url>".to_owned(), |instance| shell_word(&instance)),
+        auth_type.as_str()
+    );
+    match auth_type {
+        AuthType::Basic => {
+            command.push_str(&format!(
+                " --username={}",
+                value(&section.username, "<name>")
+            ));
+        }
+        AuthType::OAuth => {
+            command.push_str(&format!(
+                " --client-id={}",
+                value(&section.client_id, "<id>")
+            ));
+            // `auth login` given `--instance` reads no saved settings, so the
+            // command carries every one it would otherwise reset.
+            if let Some(scope) = &section.oauth_scope {
+                command.push_str(&format!(" --scope={}", shell_word(scope)));
+            }
+            if let Some(redirect_uri) = &section.redirect_uri {
+                command.push_str(&format!(" --redirect-uri={}", shell_word(redirect_uri)));
+            }
+        }
+        AuthType::Browser | AuthType::Bearer => {}
+    }
+    if section.read_only == Some(true) {
+        command.push_str(" --read-only");
+    }
+    if let Some(store @ ("plaintext" | "keyring" | "dpapi")) = store {
+        command.push_str(&format!(" --credential-store={store}"));
+    }
+    Ok(command)
+}
+
+/// `word` as one shell word: unchanged when it holds only characters no
+/// shell treats specially, else single-quoted.
+fn shell_word(word: &str) -> String {
+    // zsh expands a word starting with `=` to a command path.
+    let plain = !word.is_empty()
+        && !word.starts_with('=')
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.,:/@%+=".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// The `auth migrate` command: like the automatic migration, but an
+/// incomplete profile is an error and the advice goes to the caller.
+pub fn migrate_command(profile: &str) -> Result<Migrated, ApiError> {
+    require_section(profile)?;
+    match migrate(profile)? {
+        Migrated::Incomplete(field) => {
+            let pair = load_pair()?;
+            let section = pair
+                .file
+                .section(profile)
+                .ok_or_else(|| ApiError::NotFound(format!("config profile '{profile}'")))?
+                .trimmed();
+            Err(ApiError::InvalidInput(format!(
+                "profile {profile} records no {field}; run `{}` to sign in again and store the credential in the DPAPI store",
+                sign_in_command(profile, &section, Some("dpapi"))?
+            )))
+        }
+        other => Ok(other),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reporting
+// ---------------------------------------------------------------------------
+
+/// What `auth status` and `doctor` say about where a profile's secret lives.
+pub struct Report {
+    pub inside_guarantee: bool,
+    /// Plaintext copies of the profile's credential that remain on disk.
+    pub plaintext: Vec<PathBuf>,
+    /// A browser profile directory kept between sign-ins, which holds cookies.
+    pub kept_browser_profile: Option<PathBuf>,
+    /// Profiles that have an enrollment record but no configuration.
+    pub orphaned_records: Vec<String>,
+}
+
+/// Reports the storage state of `profile`, whose credential `backend` names.
+pub fn report(profile: &str, backend: &str) -> Result<Report, ApiError> {
+    let pair = load_pair()?;
+    let orphaned_records = pair
+        .records
+        .profiles()
+        .filter(|name| pair.file.section(name).is_none())
+        .map(str::to_string)
+        .collect();
+    Ok(Report {
+        inside_guarantee: matches!(backend, "wsl-dpapi" | "windows-dpapi"),
+        plaintext: locations(profile, &pair.file),
+        kept_browser_profile: std::env::var_os(crate::browser::BROWSER_PROFILE_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from),
+        orphaned_records,
+    })
+}
+
+/// The store's own diagnostics for the doctor: whether it is usable, and a
+/// one-line description.
+pub fn store_check() -> (bool, String) {
+    let store = match open_store() {
+        Ok(store) => store,
+        Err(error) => return (false, error.to_string()),
+    };
+    let doctor = store.doctor(dpapi::TOOL);
+    let detail = format!(
+        "{} (inside the at-rest guarantee: {}); powershell: {}",
+        doctor.backend.name(),
+        if doctor.inside_guarantee { "yes" } else { "no" },
+        doctor
+            .powershell
+            .as_ref()
+            .map_or_else(|| "not used".to_string(), |path| path.display().to_string())
+    );
+    match dpapi::store_usable(&doctor) {
+        Ok(()) => (true, detail),
+        Err(reason) => (false, format!("{detail}; {reason}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[test]
+    fn sign_in_command_carries_every_setting_the_login_writes() {
+        let section = ProfileConfig {
+            instance: Some("https://x.example.com".into()),
+            auth_type: Some("oauth".into()),
+            client_id: Some("client-1".into()),
+            oauth_scope: Some("useraccount admin".into()),
+            redirect_uri: Some("http://127.0.0.1:9000/cb".into()),
+            read_only: Some(true),
+            ..ProfileConfig::default()
+        };
+        assert_eq!(
+            sign_in_command("w", &section, Some("keyring")).unwrap(),
+            "servicenow auth login w --instance=https://x.example.com --method=oauth \
+             --client-id=client-1 --scope='useraccount admin' \
+             --redirect-uri=http://127.0.0.1:9000/cb --read-only --credential-store=keyring"
+        );
+        let basic = ProfileConfig {
+            username: Some("-alice".into()),
+            ..ProfileConfig::default()
+        };
+        assert_eq!(
+            sign_in_command("w", &basic, None).unwrap(),
+            "servicenow auth login w --instance=<url> --method=basic --username=-alice"
+        );
+        let bearer = ProfileConfig {
+            auth_type: Some("bearer".into()),
+            ..ProfileConfig::default()
+        };
+        for (store, flag) in [
+            (Some("plaintext"), " --credential-store=plaintext"),
+            (Some("dpapi"), " --credential-store=dpapi"),
+            (Some("file"), ""),
+            (None, ""),
+        ] {
+            assert_eq!(
+                sign_in_command("-w", &bearer, store).unwrap(),
+                format!(
+                    "servicenow --profile=-w auth login --instance=<url> --method=bearer{flag}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn shell_word_keeps_plain_values_and_quotes_the_rest() {
+        assert_eq!(shell_word("https://x.example.com"), "https://x.example.com");
+        assert_eq!(shell_word("a.b@example.com"), "a.b@example.com");
+        assert_eq!(shell_word("jane doe"), "'jane doe'");
+        assert_eq!(shell_word("o'brien"), "'o'\\''brien'");
+        assert_eq!(shell_word("$(id)"), "'$(id)'");
+        assert_eq!(shell_word(""), "''");
+        assert_eq!(shell_word("=ls"), "'=ls'");
+        assert_eq!(shell_word("a=b"), "a=b");
+    }
+
+    #[test]
+    fn a_frame_that_never_confirms_runs_take_four_times_and_never_the_operation() {
+        let takes = Cell::new(0);
+        let restarts = Cell::new(0);
+        let result = acquire_with(
+            || {
+                takes.set(takes.get() + 1);
+                Ok(())
+            },
+            |_| Ok(false),
+            || restarts.set(restarts.get() + 1),
+        );
+        assert_eq!(takes.get(), 4);
+        assert_eq!(restarts.get(), 3);
+        let error = result.unwrap_err();
+        assert!(is_lock_timeout(&error), "{error}");
+        assert!(
+            error
+                .to_string()
+                .contains("being changed by another servicenow process")
+        );
+    }
+
+    #[test]
+    fn a_frame_that_confirms_on_the_second_try_restarts_once() {
+        let takes = Cell::new(0);
+        let held = acquire_with(
+            || {
+                takes.set(takes.get() + 1);
+                Ok(takes.get())
+            },
+            |taken| Ok(*taken == 2),
+            || {},
+        )
+        .unwrap();
+        assert_eq!(held, 2);
+        assert_eq!(takes.get(), 2);
+    }
+}

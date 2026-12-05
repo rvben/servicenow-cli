@@ -461,7 +461,7 @@ fn profile_lock_held(directory: &Path) -> bool {
 
 fn profile_in_use(directory: &Path) -> ApiError {
     ApiError::Auth(format!(
-        "browser profile {} is in use by another browser window; close it and run `servicenow auth login` again",
+        "browser profile {} is in use by another browser window; close it and sign in again",
         directory.display()
     ))
 }

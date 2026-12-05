@@ -26,8 +26,9 @@ $ servicenow incidents mine
 - Human inputs such as incident numbers, user names, emails, group names, and
   `@me`; no routine `sys_id` hunting.
 - Zero-admin browser sign-in for SSO instances, with managed OAuth available when administrators provide it.
-- Credentials in the operating-system keychain, with a permission-locked file fallback for
-  environments such as WSL2 that do not provide a credential service.
+- Credentials in the operating-system keychain, or in a DPAPI-encrypted store on WSL2 and
+  Windows; a permission-locked plaintext file only when you ask for it with
+  `--credential-store plaintext`.
 - Beautiful responsive tables for humans; deterministic JSON, JSONL, YAML, and
   CSV for automation.
 - Read-only profiles, semantic editor patches, dry runs, and explicit dangerous
@@ -74,9 +75,19 @@ servicenow init --profile work --instance company
 servicenow auth login --profile work --instance company --method oauth \
   --client-id YOUR_CLIENT_ID
 
-# On headless Linux/WSL2, the CLI uses a protected file if no keychain is available.
-# You can also select file storage directly:
-servicenow init --profile work --instance company --insecure-storage
+# Choose where the credential is kept: auto (default), dpapi, keyring or plaintext.
+# On WSL2 and Windows, auto selects the DPAPI store; elsewhere it selects the keychain.
+servicenow init --profile work --instance company --credential-store dpapi
+
+# Plaintext file storage is explicit; --insecure-storage is an alias for it.
+servicenow init --profile work --instance company --credential-store plaintext
+
+# Move a legacy plaintext credential into the DPAPI store (WSL2 and Windows),
+# check it, then remove the plaintext copies. A profile saved with
+# --credential-store plaintext moves with `auth login --credential-store dpapi`.
+servicenow auth migrate --profile work
+servicenow auth verify --profile work
+servicenow auth forget-plaintext --profile work
 
 servicenow auth status
 servicenow auth status --offline
@@ -460,6 +471,7 @@ profile. Environment variables are useful for ephemeral automation:
 | `SERVICENOW_VERBOSE` | Report secret-free browser sign-in milestones on stderr when true, like `--verbose` |
 | `SERVICENOW_CONFIG_DIR` | Directory that holds `config.toml`, overriding the platform default |
 | `SERVICENOW_CACHE_DIR` | Override the metadata cache root |
+| `SERVICENOW_POWERSHELL` | Absolute path of the Windows PowerShell the WSL bridge runs, overriding the default |
 
 `servicenow schema` lists the same variables under `environment`.
 

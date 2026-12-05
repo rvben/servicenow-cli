@@ -13,13 +13,14 @@ use servicenow_cli::commands::{
     print_records, print_records_or, record_sys_id,
 };
 use servicenow_cli::config::{
-    AuthType, Config, ProfileConfig, active_profile_name, config_path, delete_stored_credential,
-    init_document, profile_defaults, profile_summaries, remove_profile, save_profile, use_profile,
+    AuthType, Config, LoadMode, ProfileConfig, active_profile_name, config_path, init_document,
+    profile_defaults, profile_summaries, use_profile,
 };
 use servicenow_cli::credentials::{self, StoredCredential};
 use servicenow_cli::incident;
 use servicenow_cli::metadata::{self, ReferenceKind};
 use servicenow_cli::output::{self, OutputConfig, OutputFormat, exit_code, print_error};
+use servicenow_cli::profile::{self, Retire, SignIn, Target};
 use servicenow_cli::record;
 use servicenow_cli::{out, outln};
 
@@ -111,8 +112,12 @@ enum Command {
         #[arg(long)]
         secret_stdin: bool,
 
-        /// Store the credential in the protected config file instead of the OS keychain
-        #[arg(long)]
+        /// Where to keep the credential: auto, dpapi, keyring, or plaintext
+        #[arg(long, value_enum)]
+        credential_store: Option<CredentialStoreArg>,
+
+        /// Alias for --credential-store plaintext
+        #[arg(long, conflicts_with = "credential_store")]
         insecure_storage: bool,
 
         /// Do not open a browser automatically (OAuth only)
@@ -212,6 +217,19 @@ enum Command {
     },
 }
 
+/// The credential stores `--credential-store` accepts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum CredentialStoreArg {
+    /// DPAPI on WSL and Windows, else the OS keychain
+    Auto,
+    /// Windows DPAPI (WSL and Windows)
+    Dpapi,
+    /// The OS keychain
+    Keyring,
+    /// The config file, readable by this user
+    Plaintext,
+}
+
 #[derive(Subcommand)]
 enum AuthCommand {
     /// Sign in and store the credential securely when possible
@@ -254,8 +272,12 @@ enum AuthCommand {
         #[arg(long)]
         secret_stdin: bool,
 
-        /// Store the credential in the protected config file instead of the OS keychain
-        #[arg(long)]
+        /// Where to keep the credential: auto, dpapi, keyring, or plaintext
+        #[arg(long, value_enum)]
+        credential_store: Option<CredentialStoreArg>,
+
+        /// Alias for --credential-store plaintext
+        #[arg(long, conflicts_with = "credential_store")]
         insecure_storage: bool,
 
         /// Do not open a browser automatically (OAuth only)
@@ -273,6 +295,19 @@ enum AuthCommand {
         #[arg(value_name = "PROFILE", hide = true)]
         legacy_profile: Option<String>,
     },
+
+    /// Check that the stored sign-in can be read and matches its profile
+    Verify {
+        /// Also make one request to the instance with only the stored credential
+        #[arg(long)]
+        online: bool,
+    },
+
+    /// Move a plaintext credential into the DPAPI store (WSL and Windows)
+    Migrate,
+
+    /// Remove the plaintext copy of a credential that is in the DPAPI store
+    ForgetPlaintext,
 
     /// Show the active identity and credential health
     Status {
@@ -923,20 +958,45 @@ async fn main() {
                 error.exit();
             }
             let parse_error = ApiError::InvalidInput(error.to_string().trim_end().to_string());
-            print_error(&parse_error, true);
+            print_error(&parse_error, true, None);
             std::process::exit(exit_code(&parse_error));
         }
     };
     let machine_errors = machine_readable_errors(&cli.output, cli.json);
+    let advice_profile = advice_profile(&cli);
     if let Err(error) = run(cli).await {
-        print_error(&error, machine_errors);
+        print_error(&error, machine_errors, advice_profile.as_deref());
         std::process::exit(exit_code(&error));
+    }
+}
+
+/// The profile the command runs as, for the remediation printed with an
+/// error: `init` and `auth login` default to `default`, every other command
+/// to the active profile. `None` when it cannot be told, such as a config
+/// file that does not parse.
+fn advice_profile(cli: &Cli) -> Option<String> {
+    let legacy = match &cli.command {
+        Command::Init { legacy_profile, .. }
+        | Command::Auth(AuthCommand::Login { legacy_profile, .. })
+        | Command::Auth(AuthCommand::Logout { legacy_profile }) => Some(legacy_profile),
+        _ => None,
+    };
+    if let Some(profile) = cli.profile.clone() {
+        return Some(profile);
+    }
+    match legacy {
+        Some(Some(profile)) => Some(profile.clone()),
+        Some(None) if !matches!(cli.command, Command::Auth(AuthCommand::Logout { .. })) => {
+            Some("default".into())
+        }
+        _ => active_profile_name().ok(),
     }
 }
 
 async fn run(cli: Cli) -> Result<(), ApiError> {
     let output = OutputConfig::new(&cli.output, cli.json, cli.quiet, cli.no_color)?;
     let verbose = cli.verbose;
+    profile::set_verbose(verbose);
     let profile_override = cli.profile.clone();
 
     match cli.command {
@@ -949,6 +1009,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             scope,
             redirect_uri,
             secret_stdin,
+            credential_store,
             insecure_storage,
             no_browser,
             read_only,
@@ -965,6 +1026,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 scope,
                 redirect_uri,
                 secret_stdin,
+                credential_store,
                 insecure_storage,
                 no_browser,
                 read_only,
@@ -985,6 +1047,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             scope,
             redirect_uri,
             secret_stdin,
+            credential_store,
             insecure_storage,
             no_browser,
             read_only,
@@ -1001,6 +1064,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 scope,
                 redirect_uri,
                 secret_stdin,
+                credential_store,
                 insecure_storage,
                 no_browser,
                 read_only,
@@ -1014,10 +1078,13 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 Some(profile) => profile,
                 None => active_profile_name()?,
             };
-            let removed = delete_stored_credential(&profile)?;
+            let retired = profile::retire(&profile, Retire::Logout)?;
+            let removed = retired.removed;
+            report_remaining(&profile, &retired.remaining);
             let value = serde_json::json!({
                 "profile": profile,
                 "loggedOut": removed,
+                "plaintextLocations": retired.remaining,
             });
             if output.json {
                 output.value(&value);
@@ -1025,6 +1092,165 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 outln!("Logged out of profile {profile}.");
             } else {
                 outln!("Profile {profile} had no stored credential.");
+            }
+            return Ok(());
+        }
+        Command::Auth(AuthCommand::Verify { online }) => {
+            let profile = command_profile(profile_override.as_deref())?;
+            let mut verified = profile::verify(&profile)?;
+            let mut identity = None;
+            if online
+                && let StoredCredential::OAuth {
+                    expires_at,
+                    refresh_token: Some(_),
+                    ..
+                } = &verified.credential
+                && servicenow_cli::auth::access_token_expiring(*expires_at)
+            {
+                // Refresh through the path every other command takes, then
+                // probe with the refreshed stored credential.
+                let mut config = Config::load(None, None, Some(profile.clone()))?;
+                if servicenow_cli::auth::refresh_if_needed(&mut config).await? {
+                    output.message("OAuth access token refreshed.");
+                }
+                verified = profile::verify(&profile)?;
+            }
+            if online {
+                let user_token = match &verified.credential {
+                    StoredCredential::Browser { user_token, .. } => Some(user_token.as_str()),
+                    _ => None,
+                };
+                let client = ServiceNowClient::new_with_user_token(
+                    &verified.instance,
+                    verified.username.as_deref(),
+                    verified.credential.secret(),
+                    verified.auth_type,
+                    user_token,
+                )?;
+                let users = client
+                    .list_records(
+                        "sys_user",
+                        &ListOptions {
+                            query: Some("sys_id=javascript:gs.getUserID()".into()),
+                            fields: Some(vec!["user_name".into()]),
+                            limit: 1,
+                            ..ListOptions::default()
+                        },
+                    )
+                    .await?;
+                // Like `auth status`: a response without the current user is
+                // not proof the credential works, and a user without a name
+                // is reported as null, not as a made-up name.
+                let user = users.first().ok_or_else(|| {
+                    ApiError::Other(
+                        "authentication succeeded, but the current user was not returned".into(),
+                    )
+                })?;
+                identity = field_text(user, "user_name").or_else(|| field_text(user, "name"));
+            }
+            let value = serde_json::json!({
+                "profile": verified.profile,
+                "verified": true,
+                "online": online,
+                "credentialStore": verified.backend,
+                "identity": identity,
+            });
+            if output.json {
+                output.value(&value);
+            } else if online {
+                outln!(
+                    "The stored sign-in for {} works ({}).",
+                    verified.profile,
+                    verified.backend
+                );
+            } else {
+                outln!(
+                    "The stored sign-in for {} can be read ({}).",
+                    verified.profile,
+                    verified.backend
+                );
+            }
+            return Ok(());
+        }
+        Command::Auth(AuthCommand::Migrate) => {
+            let profile = command_profile(profile_override.as_deref())?;
+            let outcome = profile::migrate_command(&profile)?;
+            // `confirmed` says whether this run's write is on disk, so it is
+            // null when nothing was written.
+            let (migrated, confirmed, enrolled, remaining) = match outcome {
+                profile::Migrated::Done { remaining } => {
+                    eprintln!("{}", profile::migration_advice(&profile, &remaining));
+                    (true, Some(true), true, remaining)
+                }
+                profile::Migrated::NotConfirmed { remaining } => {
+                    eprintln!(
+                        "{}",
+                        profile::unconfirmed_migration_advice(&profile, &remaining)
+                    );
+                    (true, Some(false), true, remaining)
+                }
+                profile::Migrated::NothingToMigrate { enrolled } => (
+                    false,
+                    None,
+                    enrolled,
+                    profile::plaintext_locations(&profile)?,
+                ),
+                profile::Migrated::Incomplete(_) => {
+                    (false, None, false, profile::plaintext_locations(&profile)?)
+                }
+            };
+            let kept_plaintext = !migrated && profile::keeps_plaintext(&profile)?;
+            if output.json {
+                output.value(&serde_json::json!({
+                    "profile": profile,
+                    "migrated": migrated,
+                    "confirmed": confirmed,
+                    "keptPlaintext": kept_plaintext,
+                    "plaintextLocations": remaining,
+                }));
+            } else if kept_plaintext {
+                outln!(
+                    "Profile {profile} keeps its credential in plaintext by choice; run {}.",
+                    profile::dpapi_login_advice(&profile)
+                );
+            } else if !migrated && remaining.is_empty() {
+                outln!("Profile {profile} has no plaintext credential to move.");
+            } else if !migrated {
+                let places = remaining
+                    .iter()
+                    .map(|path| path.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                if enrolled {
+                    outln!(
+                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places}; run `servicenow auth verify --profile {profile}`, then `servicenow auth forget-plaintext --profile {profile}`."
+                    );
+                } else {
+                    // Without an enrollment record `forget-plaintext` refuses,
+                    // so the copy goes once the profile is enrolled.
+                    outln!(
+                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places} and the profile is not enrolled in the DPAPI store; run {}, then `servicenow auth forget-plaintext --profile {profile}`.",
+                        profile::dpapi_login_advice(&profile)
+                    );
+                }
+            }
+            return Ok(());
+        }
+        Command::Auth(AuthCommand::ForgetPlaintext) => {
+            let profile = command_profile(profile_override.as_deref())?;
+            let forgotten = profile::forget_plaintext(&profile)?;
+            report_remaining(&profile, &forgotten.remaining);
+            if output.json {
+                output.value(&serde_json::json!({
+                    "profile": profile,
+                    "plaintextRemoved": forgotten.removed,
+                    "plaintextLocations": forgotten.remaining,
+                    "confirmed": forgotten.confirmed,
+                }));
+            } else if forgotten.removed {
+                outln!("Removed the plaintext credential of profile {profile}.");
+            } else {
+                outln!("Profile {profile} had no plaintext credential to remove.");
             }
             return Ok(());
         }
@@ -1062,13 +1288,14 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 format!("Remove profile '{name}' and its stored credential?"),
                 "profile removal cancelled; use --yes for non-interactive removal",
             )?;
-            let credential_removed = delete_stored_credential(&name)?;
-            let removed = remove_profile(&name)?;
-            if !removed && !credential_removed {
-                return Err(ApiError::NotFound(format!("config profile '{name}'")));
-            }
+            let retired = profile::retire(&name, Retire::Remove)?;
+            report_remaining(&name, &retired.remaining);
             if output.json {
-                output.value(&serde_json::json!({"removed": true, "profile": name}));
+                output.value(&serde_json::json!({
+                    "removed": true,
+                    "profile": name,
+                    "plaintextLocations": retired.remaining,
+                }));
             } else {
                 outln!("Removed profile {name}.");
             }
@@ -1143,23 +1370,37 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             return Ok(());
         }
         Command::Auth(AuthCommand::Status { offline: true }) => {
-            let config = Config::load(cli.instance, cli.username, cli.profile)?;
+            let config =
+                Config::load_with(LoadMode::Offline, cli.instance, cli.username, cli.profile)?;
             render_offline_auth_status(&config, &output);
             return Ok(());
         }
+        Command::Doctor { offline: false } => {
+            let metadata = Config::load_with(
+                LoadMode::Metadata,
+                cli.instance.clone(),
+                cli.username.clone(),
+                cli.profile.clone(),
+            )?;
+            let loaded = Config::load(cli.instance, cli.username, cli.profile);
+            return run_doctor(&metadata, loaded, &output).await;
+        }
         Command::Doctor { offline: true } => {
-            let config = Config::load(cli.instance, cli.username, cli.profile)?;
+            let config =
+                Config::load_with(LoadMode::Offline, cli.instance, cli.username, cli.profile)?;
             render_offline_doctor(&config, &output);
             return Ok(());
         }
         _ => {}
     }
 
-    let mut config = Config::load(cli.instance, cli.username, cli.profile)?;
-    if servicenow_cli::auth::refresh_if_needed(&mut config).await? {
-        output.message("OAuth access token refreshed.");
-    }
     if matches!(cli.command, Command::Config(ConfigCommand::Show)) {
+        let config = Config::load_with(
+            LoadMode::CredentialsOnly,
+            cli.instance,
+            cli.username,
+            cli.profile,
+        )?;
         let masked = if matches!(config.auth_type, AuthType::Browser) {
             "****".into()
         } else {
@@ -1182,6 +1423,10 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
         return Ok(());
     }
 
+    let mut config = Config::load(cli.instance, cli.username, cli.profile)?;
+    if servicenow_cli::auth::refresh_if_needed(&mut config).await? {
+        output.message("OAuth access token refreshed.");
+    }
     let client = ServiceNowClient::new_with_user_token(
         &config.instance,
         config.username.as_deref(),
@@ -1209,11 +1454,10 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
         Command::Resolve { kind, value } => metadata::resolve_reference(&client, kind, &value)
             .await
             .map(|record| emit_record(&output, record)),
-        Command::Doctor { offline: false } => run_doctor(&client, &config, &output).await,
         Command::Auth(AuthCommand::Status { offline: false }) => {
             run_auth_status(&client, &config, &output).await
         }
-        Command::Doctor { offline: true }
+        Command::Doctor { .. }
         | Command::Init { .. }
         | Command::Auth(_)
         | Command::Profile(_)
@@ -1231,7 +1475,8 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
         // failure invites a retry, which for `catalog order` orders twice.
         // Printed even with --quiet, since later commands may need a login.
         eprintln!(
-            "warning: the command succeeded, but the refreshed browser session could not be saved ({error}); run `servicenow auth login` if later commands fail"
+            "warning: the command succeeded, but the refreshed browser session could not be saved ({error}); run `servicenow auth login --profile {}` if later commands fail",
+            config.profile
         );
     }
     command_result
@@ -1372,6 +1617,19 @@ async fn request_tui_login(
         format: OutputFormat::Text,
         color: output.color,
     };
+    let marker = profile_defaults(profile)?.and_then(|saved| saved.credential_store);
+    let dpapi_platform = servicenow_cli::dpapi::is_dpapi_platform();
+    let keychain_available =
+        marker.as_deref() != Some("file") || dpapi_platform || credentials::available().is_ok();
+    let store = match tui_login_store(
+        marker.as_deref(),
+        dpapi_platform,
+        cfg!(windows),
+        keychain_available,
+    ) {
+        CredentialStoreArg::Auto => None,
+        choice => Some(choice),
+    };
     run_auth_login(
         &auth_output,
         profile.to_string(),
@@ -1382,12 +1640,41 @@ async fn request_tui_login(
         None,
         None,
         false,
+        store,
         false,
         false,
         false,
         verbose,
     )
     .await
+}
+
+/// The profile a profile command acts on: `--profile`, else the active one.
+fn command_profile(profile_override: Option<&str>) -> Result<String, ApiError> {
+    match profile_override {
+        Some(profile) => Ok(profile.into()),
+        None => active_profile_name(),
+    }
+}
+
+/// The store a TUI re-login uses: the profile's current one, with legacy and
+/// unsupported markers mapped to what the platform supports.
+fn tui_login_store(
+    marker: Option<&str>,
+    dpapi_platform: bool,
+    native_windows: bool,
+    keychain_available: bool,
+) -> CredentialStoreArg {
+    match marker {
+        Some("dpapi") => CredentialStoreArg::Dpapi,
+        Some("plaintext") => CredentialStoreArg::Plaintext,
+        Some("keyring") if native_windows => CredentialStoreArg::Auto,
+        Some("keyring") => CredentialStoreArg::Keyring,
+        Some("file") if dpapi_platform => CredentialStoreArg::Auto,
+        Some("file") if keychain_available => CredentialStoreArg::Keyring,
+        Some("file") => CredentialStoreArg::Plaintext,
+        _ => CredentialStoreArg::Auto,
+    }
 }
 
 fn tui_login_recoverable(error: &ApiError) -> bool {
@@ -1404,6 +1691,7 @@ fn tui_login_recoverable(error: &ApiError) -> bool {
             "No access token configured",
             "config profile '",
             "OAuth profile is missing client_id",
+            "Not signed in for profile",
         ]
         .iter()
         .any(|marker| message.contains(marker))
@@ -1419,6 +1707,7 @@ fn tui_connection_reason(error: &ApiError) -> String {
         || message.contains("No password configured")
         || message.contains("No browser session configured")
         || message.contains("No access token configured")
+        || message.contains("Not signed in for profile")
     {
         "This profile does not have a usable credential yet.".into()
     } else {
@@ -1518,12 +1807,16 @@ async fn run_auth_login(
     scope: Option<String>,
     redirect_uri: Option<String>,
     secret_stdin: bool,
+    credential_store: Option<CredentialStoreArg>,
     insecure_storage: bool,
     no_browser: bool,
     read_only: bool,
     verbose: bool,
 ) -> Result<bool, ApiError> {
     servicenow_cli::config::validate_profile_name(&profile)?;
+    // Every sign-in, `init` and the TUI's included, starts here, before any
+    // prompt or network request.
+    profile::refuse_new_option_like_name(&profile)?;
     if output.format == OutputFormat::Text && std::io::stdin().is_terminal() {
         output.message(&format!(
             "{}\n  Secure sign-in, tailored to your instance.",
@@ -1581,7 +1874,9 @@ async fn run_auth_login(
                         ApiError::Other(format!("failed to confirm OAuth readiness: {error}"))
                     })?;
                 if !ready {
-                    save_oauth_draft(&profile, &instance, &scope, &redirect_uri, read_only)?;
+                    let draft =
+                        save_oauth_draft(&profile, &instance, &scope, &redirect_uri, read_only)?;
+                    let kept = draft == profile::Draft::KeptSignIn;
                     let resume_command = format!("servicenow auth login {profile}");
                     if output.json {
                         output.value(&serde_json::json!({
@@ -1590,8 +1885,16 @@ async fn run_auth_login(
                             "authType": "oauth",
                             "authenticated": false,
                             "status": "awaiting-client-id",
+                            "keptSignIn": kept,
                             "resumeCommand": resume_command,
                         }));
+                    } else if kept {
+                        output.success(&format!(
+                            "Nothing changed: profile '{profile}' keeps its current sign-in"
+                        ));
+                        outln!(
+                            "\nWhen your administrator sends the client ID, switch to OAuth with:\n  {resume_command} --method oauth --client-id YOUR_CLIENT_ID"
+                        );
                     } else {
                         output.success("Setup saved—no credential was stored");
                         outln!(
@@ -1606,11 +1909,7 @@ async fn run_auth_login(
     } else {
         None
     };
-    let file_storage = if matches!(method, AuthType::Browser) {
-        None
-    } else {
-        Some(choose_credential_storage(insecure_storage)?)
-    };
+    let (target, preflight) = choose_credential_storage(credential_store, insecure_storage)?;
     let mut credential = match method {
         AuthType::Basic => StoredCredential::Basic {
             password: read_login_secret(secret_stdin, "Password", false)?,
@@ -1742,30 +2041,24 @@ async fn run_auth_login(
         }
     }
 
-    let file_storage = match file_storage {
-        Some(file_storage) => file_storage,
-        None => choose_credential_storage(insecure_storage)?,
-    };
-
     let mut profile_config = ProfileConfig::default();
     profile_config.instance = Some(instance);
     profile_config.username = username.clone();
     profile_config.auth_type = Some(method.as_str().into());
     profile_config.read_only = Some(read_only);
-    profile_config.credential_store = Some(if file_storage { "file" } else { "keyring" }.into());
-    profile_config.credential = file_storage.then_some(credential.clone());
     profile_config.client_id = configured_client_id;
     profile_config.oauth_scope = matches!(method, AuthType::OAuth).then_some(scope);
     profile_config.redirect_uri = matches!(method, AuthType::OAuth).then_some(redirect_uri);
-    if !file_storage {
-        credentials::store(&profile, &credential)?;
-    }
-    if let Err(error) = save_profile(&profile, profile_config, true) {
-        if !file_storage {
-            let _ = credentials::delete(&profile);
-        }
-        return Err(error);
-    }
+    profile::sign_in(
+        SignIn {
+            profile: &profile,
+            section: profile_config,
+            credential: Some(&credential),
+            target,
+        },
+        preflight.as_ref(),
+    )?;
+    let (reported, detail) = stored_in(target);
 
     let result = serde_json::json!({
         "profile": profile,
@@ -1773,7 +2066,8 @@ async fn run_auth_login(
         "username": username,
         "authType": method.as_str(),
         "readOnly": read_only,
-        "credentialStore": if file_storage { "config-file" } else { "os-keychain" },
+        "credentialStore": reported,
+        "credentialDetail": detail,
         "authenticated": true,
     });
     if output.json {
@@ -1805,14 +2099,7 @@ async fn run_auth_login(
                 "writes enabled"
             }
         );
-        outln!(
-            "  Credentials  {}",
-            if file_storage {
-                "config file (plaintext, mode 0600)"
-            } else {
-                "OS keychain"
-            }
-        );
+        outln!("  Credentials  {detail}");
     }
     Ok(true)
 }
@@ -1850,14 +2137,14 @@ fn save_oauth_draft(
     scope: &str,
     redirect_uri: &str,
     read_only: bool,
-) -> Result<(), ApiError> {
+) -> Result<profile::Draft, ApiError> {
     let mut draft = ProfileConfig::default();
     draft.instance = Some(instance.into());
     draft.auth_type = Some("oauth".into());
     draft.read_only = Some(read_only);
     draft.oauth_scope = Some(scope.into());
     draft.redirect_uri = Some(redirect_uri.into());
-    save_profile(profile, draft, true)
+    profile::save_draft(profile, draft)
 }
 
 async fn resolve_auth_method(
@@ -1984,24 +2271,76 @@ fn select_auth_method() -> Result<AuthType, ApiError> {
     })
 }
 
-fn choose_credential_storage(insecure_storage: bool) -> Result<bool, ApiError> {
-    if insecure_storage {
-        eprintln!(
-            "warning: the credential will be stored in plaintext in {} (protected with mode 0600 on Unix)",
-            config_path().display()
-        );
-        return Ok(true);
-    }
-    match credentials::available() {
-        Ok(()) => Ok(false),
-        Err(error) => {
+/// Resolves `--credential-store` (or its alias) to a store, running the
+/// store's availability check before any secret is read.
+fn choose_credential_storage(
+    requested: Option<CredentialStoreArg>,
+    insecure_storage: bool,
+) -> Result<(Target, Option<profile::Preflight>), ApiError> {
+    let requested = if insecure_storage {
+        CredentialStoreArg::Plaintext
+    } else {
+        requested.unwrap_or(CredentialStoreArg::Auto)
+    };
+    let dpapi_platform = servicenow_cli::dpapi::is_dpapi_platform();
+    let dpapi = |_: ()| profile::preflight().map(|check| (Target::Dpapi, Some(check)));
+    let keyring = || -> Result<(Target, Option<profile::Preflight>), ApiError> {
+        if cfg!(windows) {
+            return Err(ApiError::InvalidInput(
+                "on Windows, credentials are stored with --credential-store dpapi".into(),
+            ));
+        }
+        credentials::available().map_err(|error| {
+            let wsl = if dpapi_platform {
+                " or with `--credential-store dpapi`"
+            } else {
+                ""
+            };
+            ApiError::InvalidInput(format!(
+                "{error}; run this command again with `--credential-store plaintext`{wsl}"
+            ))
+        })?;
+        Ok((Target::Keyring, None))
+    };
+    match requested {
+        CredentialStoreArg::Plaintext => {
             eprintln!(
-                "warning: {error}; storing the credential in plaintext in {} (protected with mode 0600 on Unix)",
+                "warning: the credential will be stored in plaintext in {} (readable by this user)",
                 config_path().display()
             );
-            Ok(true)
+            Ok((Target::Plaintext, None))
         }
+        CredentialStoreArg::Dpapi => dpapi(()),
+        CredentialStoreArg::Keyring => keyring(),
+        CredentialStoreArg::Auto if dpapi_platform => dpapi(()),
+        CredentialStoreArg::Auto => keyring(),
     }
+}
+
+/// The reported store name and a human description for a sign-in target.
+fn stored_in(target: Target) -> (&'static str, &'static str) {
+    match target {
+        Target::Dpapi if cfg!(windows) => ("windows-dpapi", "Windows DPAPI (current Windows user)"),
+        Target::Dpapi => (
+            "wsl-dpapi",
+            "Windows DPAPI via the WSL bridge (current Windows user)",
+        ),
+        Target::Keyring => ("os-keychain", "OS keychain"),
+        Target::Plaintext | Target::Draft => ("config-file", "config file (plaintext)"),
+    }
+}
+
+/// Tells the user which plaintext copies of a credential remain on disk.
+fn report_remaining(profile: &str, remaining: &[std::path::PathBuf]) {
+    if remaining.is_empty() {
+        return;
+    }
+    let places = remaining
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    eprintln!("warning: a plaintext copy of the credential for {profile} remains in {places}");
 }
 
 fn required_prompt(value: Option<String>, prompt: &str) -> Result<String, ApiError> {
@@ -2054,10 +2393,72 @@ fn read_login_secret(
     }
 }
 
+/// Where the profile's secret lives, for `auth status` and `doctor`: the
+/// backend, whether it is inside the at-rest guarantee, and any plaintext
+/// copies that remain.
+fn storage_report(config: &Config) -> serde_json::Value {
+    let mut value = match profile::report(&config.profile, config.credential_store()) {
+        Ok(report) => serde_json::json!({
+            "insideGuarantee": report.inside_guarantee,
+            "plaintextLocations": report.plaintext,
+            "keptBrowserProfile": report.kept_browser_profile,
+            "orphanedRecords": report.orphaned_records,
+        }),
+        Err(error) => serde_json::json!({ "storageError": error.to_string() }),
+    };
+    if config.credential_store() == "wsl-dpapi" {
+        // Read from the environment only; reporting it never launches the bridge.
+        value["powershell"] = std::env::var(servicenow_cli::dpapi::POWERSHELL_ENV)
+            .ok()
+            .filter(|path| !path.is_empty())
+            .map_or(serde_json::Value::Null, serde_json::Value::String);
+    }
+    value
+}
+
+/// Merges the storage report into a JSON object.
+fn with_storage(mut value: serde_json::Value, config: &Config) -> serde_json::Value {
+    if let (Some(target), serde_json::Value::Object(extra)) =
+        (value.as_object_mut(), storage_report(config))
+    {
+        target.extend(extra);
+    }
+    value
+}
+
+fn print_storage_notes(storage: &serde_json::Value) {
+    match storage.get("powershell") {
+        Some(serde_json::Value::String(path)) => outln!("PowerShell: {path}"),
+        Some(_) => outln!(
+            "PowerShell: not configured; Windows PowerShell on the mounted C: drive is used ({} is unset)",
+            servicenow_cli::dpapi::POWERSHELL_ENV
+        ),
+        None => {}
+    }
+    if let Some(places) = storage["plaintextLocations"].as_array()
+        && !places.is_empty()
+    {
+        let places: Vec<&str> = places.iter().filter_map(|place| place.as_str()).collect();
+        outln!("Plaintext copies remain in: {}", places.join(", "));
+    }
+    if let Some(path) = storage["keptBrowserProfile"].as_str() {
+        outln!("A kept browser profile at {path} holds cookies outside the DPAPI guarantee.");
+    }
+    if let Some(orphans) = storage["orphanedRecords"].as_array() {
+        for name in orphans.iter().filter_map(|name| name.as_str()) {
+            outln!(
+                "Enrollment record for removed profile {name}; run `servicenow profile remove {name} --yes` to remove it."
+            );
+        }
+    }
+}
+
 fn credential_detail(config: &Config) -> &'static str {
     match config.credential_store() {
-        "config-file" => "config file (plaintext, mode 0600)",
+        "config-file" => "config file (plaintext)",
         "os-keychain" => "OS keychain",
+        "wsl-dpapi" => "Windows DPAPI via the WSL bridge (current Windows user)",
+        "windows-dpapi" => "Windows DPAPI (current Windows user)",
         "environment" => "environment variable",
         "legacy-config" => "legacy plaintext config field",
         _ => "unknown",
@@ -2097,14 +2498,17 @@ fn selected_profile(
 }
 
 fn render_offline_auth_status(config: &Config, output: &OutputConfig) {
-    let value = serde_json::json!({
-        "profile": config.profile,
-        "status": "configured",
-        "verified": false,
-        "instance": config.instance,
-        "authType": config.auth_type.as_str(),
-        "credentialStore": config.credential_store(),
-    });
+    let value = with_storage(
+        serde_json::json!({
+            "profile": config.profile,
+            "status": "configured",
+            "verified": false,
+            "instance": config.instance,
+            "authType": config.auth_type.as_str(),
+            "credentialStore": config.credential_store(),
+        }),
+        config,
+    );
     if output.json {
         output.value(&value);
     } else {
@@ -2114,13 +2518,17 @@ fn render_offline_auth_status(config: &Config, output: &OutputConfig) {
             config.auth_type.as_str(),
             credential_detail(config)
         );
+        print_storage_notes(&value);
     }
 }
 
 fn render_offline_doctor(config: &Config, output: &OutputConfig) {
     let checks = serde_json::json!([
         {"name": "configuration", "ok": true, "detail": config.instance},
-        {"name": "credentials", "ok": true, "detail": credential_detail(config)},
+        with_storage(
+            serde_json::json!({"name": "credentials", "ok": true, "detail": credential_detail(config)}),
+            config,
+        ),
         {"name": "authentication", "skipped": true, "detail": "network check skipped"},
         {"name": "table_api", "skipped": true, "detail": "network check skipped"},
         {"name": "write_safety", "ok": true, "detail": if config.read_only { "read-only mode enabled" } else { "write operations enabled" }}
@@ -2171,15 +2579,18 @@ async fn run_auth_status(
     let username = field_text(user, "user_name")
         .or_else(|| field_text(user, "name"))
         .unwrap_or_else(|| "unknown".into());
-    let value = serde_json::json!({
-        "profile": config.profile,
-        "status": "ok",
-        "verified": true,
-        "identity": username,
-        "instance": config.instance,
-        "authType": config.auth_type.as_str(),
-        "credentialStore": config.credential_store(),
-    });
+    let value = with_storage(
+        serde_json::json!({
+            "profile": config.profile,
+            "status": "ok",
+            "verified": true,
+            "identity": username,
+            "instance": config.instance,
+            "authType": config.auth_type.as_str(),
+            "credentialStore": config.credential_store(),
+        }),
+        config,
+    );
     if output.json {
         output.value(&value);
     } else {
@@ -2189,62 +2600,119 @@ async fn run_auth_status(
             config.auth_type.as_str(),
             credential_detail(config)
         );
+        print_storage_notes(&value);
     }
     Ok(())
 }
 
 async fn run_doctor(
-    client: &ServiceNowClient,
-    config: &Config,
+    metadata: &Config,
+    loaded: Result<Config, ApiError>,
     output: &OutputConfig,
 ) -> Result<(), ApiError> {
-    let users = client
-        .list_records(
-            "sys_user",
-            &ListOptions {
-                query: Some("sys_id=javascript:gs.getUserID()".into()),
-                fields: Some(vec![
-                    "sys_id".into(),
-                    "user_name".into(),
-                    "name".into(),
-                    "active".into(),
-                ]),
-                limit: 1,
-                ..ListOptions::default()
-            },
-        )
-        .await?;
-    let user = users.first().ok_or_else(|| {
-        ApiError::Other("authentication succeeded, but the current user was not returned".into())
-    })?;
-    let username = field_text(user, "user_name").unwrap_or_else(|| "unknown".into());
+    let mut config = None;
+    let mut credential_failure = None;
+    match loaded {
+        Ok(mut loaded) => match servicenow_cli::auth::refresh_if_needed(&mut loaded).await {
+            Ok(_) => config = Some(loaded),
+            Err(error) => credential_failure = Some(error),
+        },
+        Err(error) => credential_failure = Some(error),
+    }
+    let mut site_url = metadata.instance.clone();
+    let mut username = None;
+    let mut table_api = None;
+    if let Some(config) = &config {
+        let client = ServiceNowClient::new_with_user_token(
+            &config.instance,
+            config.username.as_deref(),
+            &config.secret,
+            config.auth_type,
+            config.browser_user_token.as_deref(),
+        )?;
+        let users = client
+            .list_records(
+                "sys_user",
+                &ListOptions {
+                    query: Some("sys_id=javascript:gs.getUserID()".into()),
+                    fields: Some(vec![
+                        "sys_id".into(),
+                        "user_name".into(),
+                        "name".into(),
+                        "active".into(),
+                    ]),
+                    limit: 1,
+                    ..ListOptions::default()
+                },
+            )
+            .await?;
+        let user = users.first().ok_or_else(|| {
+            ApiError::Other(
+                "authentication succeeded, but the current user was not returned".into(),
+            )
+        })?;
+        username = Some(field_text(user, "user_name").unwrap_or_else(|| "unknown".into()));
+        client
+            .list_records(
+                "incident",
+                &ListOptions {
+                    fields: Some(vec!["sys_id".into(), "number".into()]),
+                    limit: 1,
+                    ..ListOptions::default()
+                },
+            )
+            .await?;
+        table_api = Some("incident table is readable");
+        site_url = client.site_url().to_string();
+    }
 
-    client
-        .list_records(
-            "incident",
-            &ListOptions {
-                fields: Some(vec!["sys_id".into(), "number".into()]),
-                limit: 1,
-                ..ListOptions::default()
-            },
-        )
-        .await?;
-
-    let credential_detail = credential_detail(config);
-    let checks = serde_json::json!([
-        {"name": "configuration", "ok": true, "detail": config.instance},
-        {"name": "authentication", "ok": true, "detail": username},
-        {"name": "credentials", "ok": true, "detail": credential_detail},
-        {"name": "table_api", "ok": true, "detail": "incident table is readable"},
-        {
+    let credentials = with_storage(
+        match &credential_failure {
+            None => serde_json::json!({
+                "name": "credentials", "ok": true, "detail": credential_detail(metadata)
+            }),
+            Some(error) => serde_json::json!({
+                "name": "credentials", "ok": false, "detail": error.to_string()
+            }),
+        },
+        metadata,
+    );
+    let authentication = match &username {
+        Some(username) => {
+            serde_json::json!({"name": "authentication", "ok": true, "detail": username})
+        }
+        None => serde_json::json!({
+            "name": "authentication", "skipped": true, "detail": "no usable credential"
+        }),
+    };
+    let table = match table_api {
+        Some(detail) => serde_json::json!({"name": "table_api", "ok": true, "detail": detail}),
+        None => serde_json::json!({
+            "name": "table_api", "skipped": true, "detail": "no usable credential"
+        }),
+    };
+    let mut checks = vec![
+        serde_json::json!({"name": "configuration", "ok": true, "detail": metadata.instance}),
+        authentication,
+        credentials,
+        table,
+        serde_json::json!({
             "name": "write_safety",
             "ok": true,
-            "detail": if config.read_only { "read-only mode enabled" } else { "write operations enabled" }
-        }
-    ]);
+            "detail": if metadata.read_only { "read-only mode enabled" } else { "write operations enabled" }
+        }),
+    ];
+    let enrolled = matches!(metadata.credential_store(), "wsl-dpapi" | "windows-dpapi");
+    if enrolled {
+        let (ok, detail) = profile::store_check();
+        checks.push(serde_json::json!({"name": "dpapi_store", "ok": ok, "detail": detail}));
+    }
+    let ok = checks
+        .iter()
+        .all(|check| check["ok"].as_bool().unwrap_or(true));
     let result = serde_json::json!({
-        "ok": true,
-        "instance": client.site_url(),
+        "ok": ok,
+        "instance": site_url,
         "checks": checks,
     });
     if output.json {
@@ -2252,15 +2720,30 @@ async fn run_doctor(
     } else {
         outln!("ServiceNow connection\n");
         for check in result["checks"].as_array().expect("checks are an array") {
+            let marker = if check["skipped"].as_bool().unwrap_or(false) {
+                "-"
+            } else if check["ok"].as_bool().unwrap_or(true) {
+                "\u{2713}"
+            } else {
+                "x"
+            };
             outln!(
-                "  ✓ {:<16} {}",
+                "  {marker} {:<16} {}",
                 check["name"].as_str().unwrap_or("check"),
                 check["detail"].as_str().unwrap_or("")
             );
         }
-        outln!("\nReady.");
+        print_storage_notes(&result["checks"][2]);
+        if ok {
+            outln!("\nReady.");
+        }
     }
-    Ok(())
+    match credential_failure {
+        // The credential's own error keeps its kind and exit code.
+        Some(error) => Err(error),
+        None if ok => Ok(()),
+        None => Err(ApiError::Other("one or more doctor checks failed".into())),
+    }
 }
 
 async fn run_incidents(
@@ -4582,6 +5065,8 @@ fn command_behavior(path: &str) -> Value {
         "init",
         "auth login",
         "auth logout",
+        "auth migrate",
+        "auth forget-plaintext",
         "profile use",
         "profile remove",
         "attachments download",
@@ -4606,6 +5091,7 @@ fn command_behavior(path: &str) -> Value {
         || path.ends_with(" auth")
         || path.ends_with(" schema")
         || path.ends_with("auth status")
+        || path.ends_with("auth verify")
     {
         "conditional"
     } else if path == "profile"
@@ -4617,6 +5103,8 @@ fn command_behavior(path: &str) -> Value {
         || path.ends_with("profile use")
         || path.ends_with("profile remove")
         || path.ends_with("auth logout")
+        || path.ends_with("auth migrate")
+        || path.ends_with("auth forget-plaintext")
         || path.ends_with("config show")
         || path.ends_with("config init")
         || path.ends_with("config path")
@@ -4660,6 +5148,37 @@ fn command_behavior(path: &str) -> Value {
 mod tests {
     use super::*;
 
+    #[test]
+    fn tui_relogin_keeps_the_profile_store_where_the_platform_allows() {
+        use CredentialStoreArg::{Auto, Dpapi, Keyring, Plaintext};
+        for dpapi_platform in [false, true] {
+            for native_windows in [false, true] {
+                if native_windows && !dpapi_platform {
+                    continue;
+                }
+                for keychain in [false, true] {
+                    let pick =
+                        |marker| tui_login_store(marker, dpapi_platform, native_windows, keychain);
+                    assert_eq!(pick(None), Auto);
+                    assert_eq!(pick(Some("dpapi")), Dpapi);
+                    assert_eq!(pick(Some("plaintext")), Plaintext);
+                    assert_eq!(
+                        pick(Some("keyring")),
+                        if native_windows { Auto } else { Keyring }
+                    );
+                    let file = pick(Some("file"));
+                    if dpapi_platform {
+                        assert_eq!(file, Auto);
+                    } else if keychain {
+                        assert_eq!(file, Keyring);
+                    } else {
+                        assert_eq!(file, Plaintext);
+                    }
+                }
+            }
+        }
+    }
+
     fn raw_flags(args: &[&str]) -> (String, bool) {
         let args: Vec<std::ffi::OsString> = std::iter::once("servicenow")
             .chain(args.iter().copied())
@@ -4702,7 +5221,7 @@ mod tests {
     #[test]
     fn tui_recovers_only_connection_and_authentication_failures() {
         assert!(tui_login_recoverable(&ApiError::InvalidInput(
-            "No ServiceNow instance configured. Run `servicenow init`.".into()
+            "No ServiceNow instance configured.".into()
         )));
         assert!(tui_login_recoverable(&ApiError::NotFound(
             "config profile 'work'. Available: none defined".into()
@@ -4719,7 +5238,7 @@ mod tests {
     #[test]
     fn tui_connection_copy_removes_dead_end_command_instructions() {
         let reason = tui_connection_reason(&ApiError::InvalidInput(
-            "No access token configured. Run `servicenow init`.".into(),
+            "No access token configured.".into(),
         ));
         assert_eq!(
             reason,

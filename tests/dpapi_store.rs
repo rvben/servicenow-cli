@@ -1,0 +1,3597 @@
+//! Integration tests for the DPAPI credential store, driven through the real
+//! CLI against dpapi-store's fake bridge and wiremock.
+#![cfg(all(unix, feature = "test-bridge"))]
+
+#[path = "dpapi_store/rig.rs"]
+mod rig;
+
+use rig::{Rig, basic_header, dpapi_platform, expect_auth, json, stderr, stdout, user_server};
+
+const SECRET: &str = "s3cret-pw-1";
+
+#[tokio::test]
+async fn dpapi_sign_in_keeps_the_secret_in_the_store_only() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let output = rig.init_basic(&server, "dpapi", SECRET);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let result = json(&output);
+    assert_eq!(result["credentialStore"], "wsl-dpapi", "{result}");
+
+    let config = rig.config();
+    assert!(config.contains("credential_store = \"dpapi\""), "{config}");
+    assert!(!config.contains(SECRET), "{config}");
+    assert!(!rig.records().contains(SECRET));
+    assert!(rig.records().contains("wsl-dpapi"), "{}", rig.records());
+    assert_eq!(rig.entries(), 1);
+
+    // The stored secret authenticates later commands.
+    expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", stderr(&status));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn logout_removes_the_record_and_the_entry_and_later_commands_send_nothing() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(rig.entries(), 0);
+    assert!(!rig.records().contains(&rig.profile), "{}", rig.records());
+
+    server.reset().await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!status.status.success());
+    assert!(
+        stderr(&status).contains("No password configured")
+            || stdout(&status).contains("No password configured"),
+        "{} {}",
+        stderr(&status),
+        stdout(&status)
+    );
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn an_unavailable_keyring_is_an_error_and_never_falls_back_to_plaintext() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let output = rig.run_with(
+        &[
+            "init",
+            "--profile",
+            &rig.profile,
+            "--instance",
+            &server.uri(),
+            "--method",
+            "basic",
+            "--username",
+            "alice",
+            "--secret-stdin",
+            "--credential-store",
+            "keyring",
+        ],
+        &format!("{SECRET}\n"),
+        &[("SERVICENOW_TEST_KEYRING_DIR", "unavailable")],
+    );
+    assert!(!output.status.success());
+    let message = format!("{}{}", stderr(&output), stdout(&output));
+    assert!(
+        message.contains("run this command again with `--credential-store plaintext`"),
+        "a first sign-in cannot be repeated with `auth login`: {message}"
+    );
+    assert!(!message.contains("auth login"), "{message}");
+    assert!(!rig.config().contains(SECRET));
+    assert!(!rig.config_path().exists() || !rig.config().contains("[profiles."));
+}
+
+#[tokio::test]
+async fn explicit_migration_copies_the_secret_and_leaves_the_config_untouched() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let before = std::fs::read(rig.config_path()).unwrap();
+
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+    assert_eq!(rig.entries(), 1);
+    assert!(rig.records().contains("wsl-dpapi"), "{}", rig.records());
+
+    // The enrollment record outranks the legacy inline fields: change the
+    // legacy password and the stored secret still authenticates.
+    let edited = String::from_utf8(before)
+        .unwrap()
+        .replace(SECRET, "legacy-other");
+    std::fs::write(rig.config_path(), edited).unwrap();
+    expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+    let status = rig.run(
+        &["auth", "status", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    assert!(status.status.success(), "{}", stderr(&status));
+    assert_eq!(json(&status)["credentialStore"], "wsl-dpapi");
+    server.verify().await;
+}
+
+/// Removes the enrollment record, leaving the store entry behind.
+fn drop_record(rig: &Rig) {
+    std::fs::remove_file(rig.records_path()).unwrap();
+}
+
+#[tokio::test]
+async fn migration_reports_nothing_to_do_once_a_record_exists() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let again = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    assert!(again.status.success(), "{}", stderr(&again));
+    assert_eq!(json(&again)["migrated"], false);
+    assert_eq!(rig.entries(), 1);
+}
+
+#[tokio::test]
+async fn migration_finds_the_same_secret_already_present_and_refuses_a_different_one() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    drop_record(&rig);
+
+    // Same secret in the legacy fields: AlreadyPresent re-creates the record.
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let output = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert_eq!(json(&output)["migrated"], true);
+    assert!(rig.records().contains("wsl-dpapi"));
+
+    // A different legacy secret conflicts and changes nothing.
+    drop_record(&rig);
+    rig.seed_legacy(&server, Some("file"), "another-secret");
+    let before = std::fs::read(rig.config_path()).unwrap();
+    let conflict = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(!conflict.status.success());
+    let message = format!("{}{}", stderr(&conflict), stdout(&conflict));
+    assert!(
+        message.contains("already holds a different credential"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+    assert!(!rig.records_path().exists());
+}
+
+#[tokio::test]
+async fn migration_fails_closed_when_the_bridge_is_unavailable() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let before = std::fs::read(rig.config_path()).unwrap();
+    let output = rig.run_with(
+        &["auth", "migrate", "--profile", &rig.profile],
+        "",
+        &[("DPAPI_FAKE_FAULT", "exit-before-handshake")],
+    );
+    assert!(!output.status.success());
+    let message = format!("{}{}", stderr(&output), stdout(&output));
+    assert!(
+        message.contains("--credential-store plaintext"),
+        "{message}"
+    );
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+    assert!(!rig.records_path().exists());
+    assert_eq!(rig.entries(), 0);
+}
+
+#[tokio::test]
+async fn a_retryable_store_error_during_migration_fails_the_command_and_stores_nothing() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let output = rig.run_with(
+        &["auth", "migrate", "--profile", &rig.profile],
+        "",
+        &[(
+            "DPAPI_FAKE_FAULT",
+            "get=error:busy,get_locked=error:busy,set=error:busy",
+        )],
+    );
+    assert!(!output.status.success());
+    let message = format!("{}{}", stderr(&output), stdout(&output));
+    assert!(message.contains("retry"), "{message}");
+    assert!(!rig.records_path().exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn logout_right_after_a_migration_leaves_nothing_usable_or_migratable() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(!rig.config().contains(SECRET), "{}", rig.config());
+    assert_eq!(rig.entries(), 0);
+
+    server.reset().await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!status.status.success());
+    let message = format!("{}{}", stderr(&status), stdout(&status));
+    assert!(message.contains("No password configured"), "{message}");
+    let again = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    assert_eq!(json(&again)["migrated"], false, "{}", stderr(&again));
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn forget_plaintext_removes_the_legacy_secret_after_the_store_entry_is_checked() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+
+    let doctor = rig.run(
+        &[
+            "doctor",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(
+        stdout(&doctor).contains("config.toml"),
+        "{}",
+        stdout(&doctor)
+    );
+
+    let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forgotten.status.success(), "{}", stderr(&forgotten));
+    let config = rig.config();
+    assert!(!config.contains(SECRET), "{config}");
+    assert!(config.contains("credential_store = \"dpapi\""), "{config}");
+
+    let doctor = rig.run(
+        &[
+            "doctor",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    let report = json(&doctor);
+    assert!(!report.to_string().contains("config.toml\""), "{report}");
+    expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", stderr(&status));
+}
+
+/// Seeds an interrupted earlier writer's temporary copy of the config
+/// holding the profile's secret, and one of an unrelated configuration.
+fn seed_leftovers(rig: &Rig) -> (std::path::PathBuf, std::path::PathBuf) {
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, rig.config()).unwrap();
+    assert!(std::fs::read_to_string(&holding).unwrap().contains(SECRET));
+    let unrelated = rig.config_dir().join(".tmpZz99Yy");
+    std::fs::write(&unrelated, "[profiles.other]\npassword = \"x\"\n").unwrap();
+    (holding, unrelated)
+}
+
+#[tokio::test]
+async fn logout_removes_leftover_temporary_copies_holding_the_secret() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let (holding, unrelated) = seed_leftovers(&rig);
+
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(!holding.exists(), "the copy holding the secret is removed");
+    assert!(unrelated.exists(), "an unrelated temporary file is kept");
+    assert!(!message(&out).contains(".tmpAb12Cd"), "{}", message(&out));
+}
+
+#[tokio::test]
+async fn forget_plaintext_keeps_a_legacy_field_its_sign_in_never_compared() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let stray = "stray-token-never-migrated";
+    let edited = rig.config().replacen(
+        "username = \"alice\"\n",
+        &format!("username = \"alice\"\ntoken = \"{stray}\"\n"),
+        1,
+    );
+    std::fs::write(rig.config_path(), edited).unwrap();
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+
+    let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forgotten.status.success(), "{}", message(&forgotten));
+    let config = rig.config();
+    assert!(
+        !config.contains(SECRET),
+        "the compared secret goes: {config}"
+    );
+    assert!(
+        config.contains(stray),
+        "the uncompared token stays: {config}"
+    );
+    assert!(
+        json(&forgotten)["plaintextLocations"]
+            .as_array()
+            .is_some_and(|paths| paths
+                .iter()
+                .any(|path| path.as_str().unwrap().ends_with("config.toml"))),
+        "{}",
+        stdout(&forgotten)
+    );
+    assert!(
+        stderr(&forgotten).contains("`token`"),
+        "the kept field is named: {}",
+        stderr(&forgotten)
+    );
+}
+
+#[tokio::test]
+async fn forget_plaintext_removes_leftover_temporary_copies_holding_the_secret() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let (holding, unrelated) = seed_leftovers(&rig);
+
+    let out = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(!holding.exists(), "the copy holding the secret is removed");
+    assert!(unrelated.exists(), "an unrelated temporary file is kept");
+}
+
+#[tokio::test]
+async fn logout_without_a_config_write_removes_old_staged_copies_and_reports_young_ones() {
+    for command in [
+        vec!["auth", "logout", "--profile"],
+        vec!["profile", "remove", "--yes"],
+    ] {
+        retire_without_a_config_write_reports_young_staged_copies(&command).await;
+    }
+}
+
+async fn retire_without_a_config_write_reports_young_staged_copies(command: &[&str]) {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    // An orphan record: the profile's section is gone, so logout writes no config.
+    std::fs::write(rig.config_path(), "").unwrap();
+    let staged = |random: &str| rig.config_dir().join(format!("config.toml.{random}.tmp"));
+    let old = staged("0123456789abcdef");
+    let young = staged("fedcba9876543210");
+    let content = format!("[profiles.{}]\npassword = \"{SECRET}\"\n", rig.profile);
+    std::fs::write(&old, &content).unwrap();
+    std::fs::write(&young, &content).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&old)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
+        .unwrap();
+
+    let mut args = command.to_vec();
+    args.extend([rig.profile.as_str(), "-o", "json"]);
+    let out = rig.run(&args, "");
+    assert!(out.status.success(), "{command:?}: {}", message(&out));
+    assert!(!rig.records().contains(&rig.profile), "{}", rig.records());
+    assert!(!old.exists(), "the old staged copy is removed");
+    assert!(young.exists(), "a young staged copy is kept");
+    assert!(
+        stderr(&out).contains("fedcba9876543210"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        json(&out)["plaintextLocations"],
+        serde_json::json!([young.display().to_string()]),
+        "{command:?}"
+    );
+}
+
+#[tokio::test]
+async fn offline_status_and_doctor_report_the_configured_powershell_only_for_dpapi() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let bridge = env!("CARGO_BIN_EXE_servicenow-test-bridge");
+    let status = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(status.status.success(), "{}", message(&status));
+    assert_eq!(json(&status)["powershell"], bridge, "{}", stdout(&status));
+    let doctor = rig.run(
+        &[
+            "doctor",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert_eq!(
+        json(&doctor)["checks"][1]["powershell"],
+        bridge,
+        "{}",
+        stdout(&doctor)
+    );
+    let text = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "text",
+        ],
+        "",
+    );
+    assert!(
+        stdout(&text).contains(&format!("PowerShell: {bridge}")),
+        "{}",
+        stdout(&text)
+    );
+
+    let plain = Rig::new();
+    plain.seed_legacy(&server, Some("plaintext"), SECRET);
+    let status = plain.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &plain.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(status.status.success(), "{}", message(&status));
+    assert!(
+        json(&status).get("powershell").is_none(),
+        "{}",
+        stdout(&status)
+    );
+}
+
+#[tokio::test]
+async fn offline_status_and_doctor_fail_for_a_profile_without_a_credential() {
+    let server = user_server().await;
+    let offline = |rig: &Rig| {
+        [
+            rig.run(
+                &["auth", "status", "--offline", "--profile", &rig.profile],
+                "",
+            ),
+            rig.run(&["doctor", "--offline", "--profile", &rig.profile], ""),
+        ]
+    };
+
+    // Positive control: a keyring profile with its entry passes.
+    let keyring = Rig::new();
+    let login = keyring.run(&login_args(&keyring, &server.uri(), "keyring"), "pw\n");
+    assert!(login.status.success(), "{}", message(&login));
+    for out in offline(&keyring) {
+        assert!(out.status.success(), "{}", message(&out));
+    }
+    // The keyring marker without its entry.
+    std::fs::remove_file(
+        keyring
+            .keyring_dir()
+            .join(format!("{}.json", keyring.profile)),
+    )
+    .unwrap();
+    for out in offline(&keyring) {
+        assert!(!out.status.success(), "{}", message(&out));
+        assert!(
+            message(&out).contains(&format!(
+                "Not signed in for profile '{0}'; run `servicenow auth login {0}`",
+                keyring.profile
+            )),
+            "{}",
+            message(&out)
+        );
+    }
+
+    // No credential and no marker at all.
+    let none = Rig::new();
+    std::fs::create_dir_all(none.config_dir()).unwrap();
+    std::fs::write(
+        none.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\n",
+            p = none.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+    for out in offline(&none) {
+        assert!(!out.status.success(), "{}", message(&out));
+        assert!(
+            message(&out).contains("No password configured"),
+            "{}",
+            message(&out)
+        );
+    }
+}
+
+#[tokio::test]
+async fn offline_status_and_doctor_refuse_an_enrolled_sign_in_for_an_instance_override() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let other = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    // Any bridge launch fails, so a passing offline run never reached the store.
+    let no_bridge = [("DPAPI_FAKE_FAULT", "exit-before-handshake")];
+    let offline = |instance: Option<&str>| {
+        let mut prefix = Vec::new();
+        if let Some(instance) = instance {
+            prefix.extend(["--instance", instance]);
+        }
+        [
+            vec!["auth", "status", "--offline"],
+            vec!["doctor", "--offline"],
+        ]
+        .map(|command| {
+            let mut args = prefix.clone();
+            args.extend(command);
+            args.extend(["--profile", rig.profile.as_str()]);
+            rig.run_with(&args, "", &no_bridge)
+        })
+    };
+
+    for out in offline(None) {
+        assert!(out.status.success(), "{}", message(&out));
+    }
+    let other_uri = other.uri();
+    for out in offline(Some(&other_uri)) {
+        assert!(!out.status.success(), "{}", message(&out));
+        assert!(
+            message(&out).contains("the saved sign-in"),
+            "{}",
+            message(&out)
+        );
+    }
+}
+
+/// Without `WSL_DISTRO_NAME` the store cannot bind a sign-in: an explicit
+/// choice of it is refused with the reason and the alternatives, before any
+/// secret is read or the bridge launched.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_explicit_dpapi_choice_without_a_distro_name_names_the_reason() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let output = rig
+        .command()
+        .args(login_args(&rig, &server.uri(), "dpapi"))
+        .env("DPAPI_FAKE_FAULT", "exit-before-handshake")
+        .env_remove("WSL_DISTRO_NAME")
+        .stdin(std::process::Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let text = message(&output);
+    assert!(text.contains("WSL_DISTRO_NAME is not set"), "{text}");
+    assert!(text.contains("--credential-store keyring"), "{text}");
+    assert!(!rig.records_path().exists());
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_mistyped_config_value_is_not_echoed_in_the_parse_error() {
+    // A value of the wrong type is quoted by the deserializer's message.
+    for (line, secret) in [
+        ("password = 48151623".to_string(), "48151623"),
+        (format!("credential = \"{SECRET}\""), SECRET),
+    ] {
+        let rig = Rig::new();
+        std::fs::create_dir_all(rig.config_dir()).unwrap();
+        std::fs::write(
+            rig.config_path(),
+            format!(
+                "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"https://example.com\"\n{line}\n",
+                p = rig.profile
+            ),
+        )
+        .unwrap();
+        let out = rig.run(&["auth", "status", "--offline"], "");
+        assert!(!out.status.success(), "{line}: {}", message(&out));
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(text.contains("config.toml"), "{line}: {text}");
+        assert!(text.contains("invalid type"), "{line}: {text}");
+        assert!(!text.contains(secret), "{line}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_over_plaintext_removes_a_young_staged_copy_holding_it() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(
+        rig.init_basic(&server, "plaintext", SECRET)
+            .status
+            .success()
+    );
+    // An interrupted write leaves a staged copy of the config holding SECRET.
+    let killed = rig.run_with(
+        &["profile", "use", &rig.profile],
+        "",
+        &[("SERVICENOW_TEST_WRITE_FAULT", "config.toml:leave-staged")],
+    );
+    assert!(!killed.status.success());
+    let staged = || dpapi_store::durable::staged_copies(&rig.config_path()).unwrap();
+    assert_eq!(staged().len(), 1);
+
+    let login = rig.run(&login_args(&rig, &server.uri(), "dpapi"), "newer-pw\n");
+    assert!(login.status.success(), "{}", message(&login));
+    assert_eq!(staged(), Vec::<std::path::PathBuf>::new());
+    assert!(!rig.config().contains(SECRET), "{}", rig.config());
+}
+
+#[tokio::test]
+async fn logout_after_an_interrupted_switch_from_keyring_removes_the_keyring_entry() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "keyring", SECRET).status.success());
+    let entry = rig.keyring_dir().join(format!("{}.json", rig.profile));
+    assert!(entry.exists());
+    // The switch writes config.toml (marker dpapi) and dies before the record.
+    let switch = rig.run_with(
+        &login_args(&rig, &server.uri(), "dpapi"),
+        "newer-pw\n",
+        &[(
+            "SERVICENOW_TEST_WRITE_FAULT",
+            "enrollment.toml:leave-staged",
+        )],
+    );
+    assert!(!switch.status.success());
+    assert!(
+        rig.config().contains("credential_store = \"dpapi\""),
+        "{}",
+        rig.config()
+    );
+    assert!(!rig.records().contains(&rig.profile));
+
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(!entry.exists());
+    assert_eq!(json(&out)["loggedOut"], true, "{}", stdout(&out));
+}
+
+#[tokio::test]
+async fn logout_of_a_plaintext_profile_leaves_the_os_keychain_alone() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(
+        rig.init_basic(&server, "plaintext", SECRET)
+            .status
+            .success()
+    );
+    // A keyring entry under the same name that logout must not touch.
+    std::fs::create_dir_all(rig.keyring_dir()).unwrap();
+    let entry = rig.keyring_dir().join(format!("{}.json", rig.profile));
+    std::fs::write(&entry, b"{}").unwrap();
+
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(!rig.config().contains(SECRET), "{}", rig.config());
+    assert!(entry.exists());
+    assert!(!message(&out).contains("keychain"), "{}", message(&out));
+}
+
+#[tokio::test]
+async fn logout_warns_when_a_stray_keyring_entry_cannot_be_removed() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    // A directory where the keyring entry file would be makes its removal fail.
+    std::fs::create_dir_all(rig.keyring_dir().join(format!("{}.json", rig.profile))).unwrap();
+
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        message(&out).contains("may remain in the OS keychain"),
+        "{}",
+        message(&out)
+    );
+    assert_eq!(rig.entries(), 0);
+}
+
+#[tokio::test]
+async fn forget_plaintext_with_the_entry_deleted_removes_nothing() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    for file in dpapi_store::test_support::files_under(&rig.store_dir()).unwrap() {
+        if file.extension().is_some_and(|ext| ext == "dpapi") {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    let (holding, unrelated) = seed_leftovers(&rig);
+    let before = std::fs::read(rig.config_path()).unwrap();
+    let output = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+    assert!(
+        holding.exists(),
+        "the only remaining copy of the secret must survive a refused forget"
+    );
+    assert!(unrelated.exists());
+}
+
+#[tokio::test]
+async fn verify_fails_when_the_entry_is_gone_even_with_an_environment_token() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let ok = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(ok.status.success(), "{}", stderr(&ok));
+    for file in dpapi_store::test_support::files_under(&rig.store_dir()).unwrap() {
+        if file.extension().is_some_and(|ext| ext == "dpapi") {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    let gone = rig.run_with(
+        &["auth", "verify", "--profile", &rig.profile],
+        "",
+        &[("SERVICENOW_PASSWORD", "from-the-environment")],
+    );
+    assert!(!gone.status.success(), "{}{}", stdout(&gone), stderr(&gone));
+}
+
+#[tokio::test]
+async fn an_unparsable_enrollment_record_is_an_error() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    std::fs::write(rig.records_path(), "[[[ not toml").unwrap();
+    let output = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    let message = format!("{}{}", stderr(&output), stdout(&output));
+    assert!(message.contains("enrollment"), "{message}");
+}
+
+fn message(output: &std::process::Output) -> String {
+    format!("{}{}", stderr(output), stdout(output))
+}
+
+fn login_args<'a>(rig: &'a Rig, instance: &'a str, store: &'a str) -> Vec<&'a str> {
+    vec![
+        "auth",
+        "login",
+        &rig.profile,
+        "--instance",
+        instance,
+        "--method",
+        "basic",
+        "--username",
+        "alice",
+        "--secret-stdin",
+        "--credential-store",
+        store,
+    ]
+}
+
+const RECORD_WRITE_FAILS: &str = "enrollment.toml:before-rename";
+
+#[tokio::test]
+async fn a_keyring_re_login_whose_config_write_fails_keeps_the_previous_keyring_sign_in() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let first = rig.run(&login_args(&rig, &server.uri(), "keyring"), "first-pw\n");
+    assert!(first.status.success(), "{}", message(&first));
+
+    let again = rig.run_with(
+        &login_args(&rig, &server.uri(), "keyring"),
+        "second-pw\n",
+        &[("SERVICENOW_TEST_WRITE_FAULT", "config.toml:before-rename")],
+    );
+    assert!(!again.status.success(), "{}", message(&again));
+
+    server.reset().await;
+    expect_auth(&server, &basic_header("alice", "first-pw"), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_first_keyring_login_whose_config_write_fails_leaves_no_keyring_entry() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let out = rig.run_with(
+        &login_args(&rig, &server.uri(), "keyring"),
+        "pw\n",
+        &[("SERVICENOW_TEST_WRITE_FAULT", "config.toml:before-rename")],
+    );
+    assert!(!out.status.success(), "{}", message(&out));
+    assert!(
+        !rig.keyring_dir()
+            .join(format!("{}.json", rig.profile))
+            .exists(),
+        "the new keyring entry is removed"
+    );
+}
+
+fn port_of(server: &wiremock::MockServer) -> String {
+    server.address().port().to_string()
+}
+
+fn record_port(rig: &Rig) -> String {
+    rig.records()
+        .lines()
+        .find_map(|line| line.strip_prefix("port = "))
+        .unwrap_or_default()
+        .to_string()
+}
+
+#[tokio::test]
+async fn signing_in_to_another_instance_replaces_the_entry_and_deletes_the_old_one() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let two = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    let out = rig.run(&login_args(&rig, &two.uri(), "dpapi"), "second-pw\n");
+    assert!(out.status.success(), "{}", message(&out));
+    assert_eq!(rig.entries(), 1);
+    assert_eq!(record_port(&rig), port_of(&two));
+    expect_auth(&two, &basic_header("alice", "second-pw"), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    two.verify().await;
+}
+
+/// A stored entry that cannot be decrypted, or that belongs to another
+/// environment, is fixed by signing in again: an authentication error whose
+/// remediation names the active profile, since `auth login` without one
+/// signs in `default`.
+#[tokio::test]
+async fn an_unreadable_entry_is_an_auth_error_naming_the_active_profile() {
+    for fault in ["get=error:corrupt", "get=error:wrong-environment"] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+        assert!(
+            rig.config()
+                .contains(&format!("active_profile = \"{}\"", rig.profile))
+        );
+        for args in [
+            &["auth", "verify", "-o", "json"][..],
+            &["auth", "status", "-o", "json"][..],
+        ] {
+            let out = rig.run_with(args, "", &[("DPAPI_FAKE_FAULT", fault)]);
+            assert_eq!(
+                out.status.code(),
+                Some(3),
+                "{fault} {args:?}: {}",
+                message(&out)
+            );
+            let envelope: serde_json::Value = serde_json::from_str(stderr(&out).trim())
+                .unwrap_or_else(|_| panic!("{fault} {args:?}: {}", stderr(&out)));
+            let error = &envelope["error"];
+            assert_eq!(error["kind"], "auth", "{envelope}");
+            assert_eq!(
+                error["remediation"],
+                format!(
+                    "run `servicenow auth login --profile {}` to sign in again",
+                    rig.profile
+                ),
+                "{envelope}"
+            );
+            assert!(
+                !error["message"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .contains("auth login"),
+                "{envelope}"
+            );
+        }
+    }
+}
+
+/// A delete whose outcome is unknown may have been applied, so the warning
+/// says the entry may remain; a delete that was refused says it remains.
+#[tokio::test]
+async fn a_logout_warning_says_may_remain_only_when_the_delete_outcome_is_unknown() {
+    for (fault, verb, left) in [
+        ("delete=apply-then-exit", "may remain", 0),
+        ("delete=error:corrupt", "remains", 1),
+    ] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+        let out = rig.run_with(
+            &["auth", "logout", "--profile", &rig.profile],
+            "",
+            &[("DPAPI_FAKE_FAULT", fault)],
+        );
+        assert!(out.status.success(), "{fault}: {}", message(&out));
+        let text = stderr(&out);
+        assert!(
+            text.contains(&format!("an encrypted entry {verb} in the DPAPI store")),
+            "{fault}: {text}"
+        );
+        assert_eq!(rig.entries(), left, "{fault}");
+    }
+}
+
+/// `auth migrate` leaves a plaintext-by-choice profile alone and says so.
+#[tokio::test]
+async fn migrating_a_plaintext_profile_says_it_keeps_plaintext_by_choice() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(
+        rig.init_basic(&server, "plaintext", SECRET)
+            .status
+            .success()
+    );
+    let out = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert_eq!(json(&out)["migrated"], false, "{}", stdout(&out));
+    assert_eq!(json(&out)["keptPlaintext"], true, "{}", stdout(&out));
+    let out = rig.run(
+        &[
+            "auth",
+            "migrate",
+            "--profile",
+            &rig.profile,
+            "--output",
+            "text",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        stdout(&out).contains("keeps its credential in plaintext by choice"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(rig.config().contains(SECRET), "{}", rig.config());
+}
+
+#[tokio::test]
+async fn switching_to_plaintext_with_the_bridge_down_warns_and_drops_the_record() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "plaintext"),
+        "plain-pw\n",
+        &[("DPAPI_FAKE_FAULT", "exit-before-handshake")],
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        stderr(&out).contains("an encrypted entry remains"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!rig.records().contains(&rig.profile), "{}", rig.records());
+    assert!(rig.config().contains("credential_store = \"plaintext\""));
+    assert!(rig.config().contains("plain-pw"));
+}
+
+#[tokio::test]
+async fn a_failed_record_write_on_first_sign_in_deletes_only_its_own_entry() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        "pw\n",
+        &[("SERVICENOW_TEST_WRITE_FAULT", RECORD_WRITE_FAILS)],
+    );
+    assert!(!out.status.success());
+    assert_eq!(rig.entries(), 0);
+    assert!(!rig.records().contains(&rig.profile));
+    assert!(!rig.config().contains("[profiles."), "{}", rig.config());
+}
+
+#[tokio::test]
+async fn an_unconfirmed_record_write_keeps_the_entry_and_the_record() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        "pw\n",
+        &[(
+            "SERVICENOW_TEST_WRITE_FAULT",
+            "enrollment.toml:not-confirmed",
+        )],
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        stderr(&out).contains("not confirmed on disk"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(rig.entries(), 1);
+    assert!(rig.records().contains("wsl-dpapi"));
+}
+
+#[tokio::test]
+async fn an_unconfirmed_record_write_on_a_changed_binding_keeps_both_entries() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let two = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    let out = rig.run_with(
+        &login_args(&rig, &two.uri(), "dpapi"),
+        "second-pw\n",
+        &[(
+            "SERVICENOW_TEST_WRITE_FAULT",
+            "enrollment.toml:not-confirmed",
+        )],
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        stderr(&out).contains("previous sign-in's encrypted entry was kept"),
+        "{}",
+        stderr(&out)
+    );
+    assert_eq!(
+        rig.entries(),
+        2,
+        "the old entry stays until the record is confirmed"
+    );
+}
+
+#[tokio::test]
+async fn a_changed_binding_with_a_failing_record_write_keeps_the_old_sign_in_working() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let two = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    let out = rig.run_with(
+        &login_args(&rig, &two.uri(), "dpapi"),
+        "second-pw\n",
+        &[("SERVICENOW_TEST_WRITE_FAULT", RECORD_WRITE_FAILS)],
+    );
+    assert!(!out.status.success());
+    assert_eq!(rig.entries(), 1, "the new entry is deleted");
+    assert_eq!(record_port(&rig), port_of(&one), "the old record stays");
+    assert!(rig.config().contains(&one.uri()), "{}", rig.config());
+
+    expect_auth(&one, &basic_header("alice", SECRET), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    one.verify().await;
+}
+
+#[tokio::test]
+async fn when_the_restore_fails_too_the_mismatch_is_reported_and_the_next_command_sends_nothing() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let two = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    let out = rig.run_with(
+        &login_args(&rig, &two.uri(), "dpapi"),
+        "second-pw\n",
+        &[(
+            "SERVICENOW_TEST_WRITE_FAULT",
+            "enrollment.toml:before-rename,config.toml:before-rename:2",
+        )],
+    );
+    assert!(!out.status.success());
+    assert!(
+        message(&out).contains("no longer matches the profile"),
+        "{}",
+        message(&out)
+    );
+
+    one.reset().await;
+    two.reset().await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!status.status.success());
+    assert!(
+        message(&status).contains("the saved sign-in"),
+        "{}",
+        message(&status)
+    );
+    assert!(one.received_requests().await.unwrap().is_empty());
+    assert!(two.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_same_binding_re_login_with_a_failing_config_write_keeps_a_working_sign_in() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        "newer-pw\n",
+        &[("SERVICENOW_TEST_WRITE_FAULT", "config.toml:before-rename")],
+    );
+    assert!(!out.status.success());
+    assert!(
+        message(&out).contains("could not be saved"),
+        "{}",
+        message(&out)
+    );
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    assert_eq!(rig.entries(), 1);
+}
+
+#[tokio::test]
+async fn an_outcome_unknown_set_that_landed_completes_only_after_the_second_set_succeeds() {
+    // Bridge launches on a first sign-in: identify 0, probe 1, set 2,
+    // get_locked 3, retried set 4.
+    let one = user_server().await;
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.store_dir()).unwrap();
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        "pw\n",
+        &[("DPAPI_FAKE_FAULT", "set=apply-then-exit@2")],
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert_eq!(rig.entries(), 1);
+    assert!(rig.records().contains("wsl-dpapi"));
+
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.store_dir()).unwrap();
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        "pw\n",
+        &[(
+            "DPAPI_FAKE_FAULT",
+            "set=apply-then-exit@2,set=apply-then-exit@4",
+        )],
+    );
+    assert!(!out.status.success());
+    assert!(message(&out).contains("unknown"), "{}", message(&out));
+    assert!(
+        !rig.records().contains(&rig.profile),
+        "no record without a confirmed entry"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_second_set_after_an_unknown_outcome_removes_the_new_entry_and_reports_unknown() {
+    // Bridge launches on a first sign-in: identify 0, probe 1, set 2,
+    // get_locked 3, retried set 4. The first set lands; the retried one fails.
+    let one = user_server().await;
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.store_dir()).unwrap();
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        "pw\n",
+        &[(
+            "DPAPI_FAKE_FAULT",
+            "set=apply-then-exit@2,set=exit-during-request@4",
+        )],
+    );
+    assert!(!out.status.success());
+    assert!(
+        message(&out).contains("outcome unknown"),
+        "{}",
+        message(&out)
+    );
+    assert_eq!(rig.entries(), 0, "the unconfirmed new entry is removed");
+    assert!(!rig.records().contains(&rig.profile), "{}", rig.records());
+}
+
+#[tokio::test]
+async fn a_set_that_never_landed_leaves_no_entry_and_no_record() {
+    let one = user_server().await;
+    let rig = Rig::new();
+    let out = rig.run_with(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        "pw\n",
+        &[("DPAPI_FAKE_FAULT", "set=exit-during-request")],
+    );
+    assert!(!out.status.success());
+    assert_eq!(rig.entries(), 0);
+    assert!(!rig.records().contains(&rig.profile));
+}
+
+#[tokio::test]
+async fn a_stored_sign_in_is_refused_for_an_instance_override_and_nothing_is_sent_there() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let other = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    other.reset().await;
+    let out = rig.run(
+        &[
+            "--instance",
+            &other.uri(),
+            "--profile",
+            &rig.profile,
+            "auth",
+            "status",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(
+        message(&out).contains("the saved sign-in"),
+        "{}",
+        message(&out)
+    );
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_legacy_inline_password_is_not_sent_to_an_overriding_instance() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let other = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+            p = rig.profile,
+            uri = one.uri(),
+        ),
+    )
+    .unwrap();
+    other.reset().await;
+    let out = rig.run(
+        &[
+            "--instance",
+            &other.uri(),
+            "--profile",
+            &rig.profile,
+            "auth",
+            "status",
+        ],
+        "",
+    );
+    assert!(!out.status.success());
+    assert!(other.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn profile_use_keeps_another_profiles_legacy_password() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    rig.seed_legacy(&one, Some("file"), SECRET);
+    let mut config = rig.config();
+    config.push_str(
+        "\n[profiles.other]\ninstance = \"https://other.example.com\"\nauth_type = \"basic\"\nusername = \"bob\"\npassword = \"legacy-bob\"\n",
+    );
+    std::fs::write(rig.config_path(), config).unwrap();
+    let out = rig.run(&["profile", "use", "other"], "");
+    assert!(out.status.success(), "{}", message(&out));
+    let config = rig.config();
+    assert!(config.contains("password = \"legacy-bob\""), "{config}");
+    assert!(config.contains(SECRET), "{config}");
+}
+
+#[tokio::test]
+async fn a_sign_in_over_the_kind_limit_is_refused_and_one_at_the_limit_is_stored() {
+    let one = user_server().await;
+    let rig = Rig::new();
+    let out = rig.run(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        &format!("{}\n", "x".repeat(4096)),
+    );
+    assert!(!out.status.success());
+    assert!(message(&out).contains("4 KiB"), "{}", message(&out));
+    assert_eq!(rig.entries(), 0);
+    assert!(!rig.records().contains(&rig.profile));
+
+    let ok = rig.run(
+        &login_args(&rig, &one.uri(), "dpapi"),
+        &format!("{}\n", "x".repeat(3000)),
+    );
+    assert!(ok.status.success(), "{}", message(&ok));
+    assert_eq!(rig.entries(), 1);
+}
+
+/// Two first sign-ins to different instances, ordered by `frame-guarded`:
+/// A holds its binding's guard and pauses, B signs in and completes, A is
+/// released, finds a record implying a guard it does not hold, restarts, and
+/// the run ends with A's record, its entry, and B's entry retired.
+#[tokio::test]
+async fn a_sign_in_that_finds_a_record_it_holds_no_guard_for_restarts_and_retires_the_other_entry()
+{
+    let rig = Rig::new();
+    let first = user_server().await;
+    let second = user_server().await;
+    let (first_uri, second_uri) = (first.uri(), second.uri());
+    let mut a = rig.spawn(
+        &[&["--verbose"][..], &login_args(&rig, &first_uri, "dpapi")].concat(),
+        "a-pw\n",
+        &[("SERVICENOW_TEST_PAUSE", "frame-guarded")],
+    );
+    rig.wait_reached("frame-guarded");
+    let b = rig.run(&login_args(&rig, &second_uri, "dpapi"), "b-pw\n");
+    assert!(b.status.success(), "{}", message(&b));
+    assert_eq!(rig.entries(), 1);
+    assert_eq!(record_port(&rig), port_of(&second));
+    assert!(a.is_running(), "A is still paused");
+
+    rig.release("frame-guarded");
+    let a = a.wait();
+    assert!(a.status.success(), "{}", message(&a));
+    let restarts = stderr(&a)
+        .lines()
+        .filter(|line| *line == "profile changed by another process; restarting")
+        .count();
+    assert_eq!(restarts, 1, "{}", stderr(&a));
+    assert_eq!(rig.entries(), 1, "B's entry is retired");
+    assert_eq!(record_port(&rig), port_of(&first), "{}", rig.records());
+}
+
+/// Starts `racer` while `paused` sits at a point that holds the config lock,
+/// following the plan's sequence: the racer pre-releases `config-lock-wait`,
+/// reports that it reached the lock, and must still be running 3 s later.
+/// Returns the racer for the caller to finish after releasing `paused`.
+fn start_blocked_racer(rig: &Rig, args: &[&str], stdin: &str) -> rig::Running {
+    rig.release("config-lock-wait");
+    let mut racer = rig.spawn(
+        args,
+        stdin,
+        &[("SERVICENOW_TEST_PAUSE", "config-lock-wait")],
+    );
+    rig.wait_reached("config-lock-wait");
+    assert!(
+        !racer.finish_within(std::time::Duration::from_secs(3)),
+        "the racer finished while the lock was held"
+    );
+    racer
+}
+
+#[tokio::test]
+async fn a_paired_read_holds_the_shared_lock_so_a_racing_re_login_cannot_split_it() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let two = user_server().await;
+    assert!(rig.init_basic(&one, "dpapi", SECRET).status.success());
+    expect_auth(&one, &basic_header("alice", SECRET), 1).await;
+
+    let reader = rig.spawn(
+        &["auth", "status", "--profile", &rig.profile],
+        "",
+        &[("SERVICENOW_TEST_PAUSE", "between-reads")],
+    );
+    rig.wait_reached("between-reads");
+    let two_uri = two.uri();
+    let racer = start_blocked_racer(&rig, &login_args(&rig, &two_uri, "dpapi"), "second-pw\n");
+
+    rig.release("between-reads");
+    let reader = reader.wait();
+    assert!(reader.status.success(), "{}", message(&reader));
+    let racer = racer.wait();
+    assert!(racer.status.success(), "{}", message(&racer));
+    one.verify().await;
+    assert_eq!(record_port(&rig), port_of(&two));
+}
+
+#[tokio::test]
+async fn a_write_back_holds_the_lock_from_its_compare_to_its_write() {
+    let rig = Rig::new();
+    let one = user_server().await;
+    let two = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"browser\"\ncredential_store = \"plaintext\"\n\n[profiles.{p}.credential]\nkind = \"browser\"\ncookie = \"JSESSIONID=initial-session\"\nuser_token = \"synthetic-user-token\"\n",
+            p = rig.profile,
+            uri = one.uri(),
+        ),
+    )
+    .unwrap();
+    one.reset().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/now/table/incident"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header("set-cookie", "JSESSIONID=rotated-session; Path=/; HttpOnly")
+                .set_body_json(serde_json::json!({"result": []})),
+        )
+        .mount(&one)
+        .await;
+
+    let writer = rig.spawn(
+        &["--profile", &rig.profile, "incidents", "list"],
+        "",
+        &[("SERVICENOW_TEST_PAUSE", "writeback-compare")],
+    );
+    rig.wait_reached("writeback-compare");
+    let two_uri = two.uri();
+    let racer = start_blocked_racer(
+        &rig,
+        &login_args(&rig, &two_uri, "plaintext"),
+        "second-pw\n",
+    );
+
+    rig.release("writeback-compare");
+    let writer = writer.wait();
+    assert!(writer.status.success(), "{}", message(&writer));
+    let racer = racer.wait();
+    assert!(racer.status.success(), "{}", message(&racer));
+    let config = rig.config();
+    assert!(config.contains(&two.uri()), "{config}");
+    assert!(
+        !config.contains("rotated-session"),
+        "the old instance's cookie survives under the new one: {config}"
+    );
+}
+
+fn token_response(access: &str) -> wiremock::ResponseTemplate {
+    wiremock::ResponseTemplate::new(200)
+        .set_delay(std::time::Duration::from_millis(700))
+        .set_body_json(serde_json::json!({
+            "access_token": access,
+            "refresh_token": "new-refresh",
+            "token_type": "Bearer",
+            "expires_in": 3600
+        }))
+}
+
+async fn token_server(access: &str, calls: u64) -> wiremock::MockServer {
+    use wiremock::matchers::{method, path};
+    let server = user_server().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/oauth_token.do"))
+        .respond_with(token_response(access))
+        .expect(calls)
+        .mount(&server)
+        .await;
+    server
+}
+
+fn migrate_oauth(rig: &Rig) {
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(rig.records().contains("oauth"), "{}", rig.records());
+}
+
+#[tokio::test]
+async fn two_processes_refreshing_an_expired_oauth_token_send_one_exchange() {
+    let rig = Rig::new();
+    let server = token_server("fresh-access", 1).await;
+    rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+    migrate_oauth(&rig);
+
+    let args = [
+        "auth",
+        "status",
+        "--profile",
+        rig.profile.as_str(),
+        "-o",
+        "json",
+    ];
+    let first = rig.spawn(&args, "", &[]);
+    let second = rig.spawn(&args, "", &[]);
+    for output in [first.wait(), second.wait()] {
+        assert!(output.status.success(), "{}", stderr(&output));
+    }
+    server.verify().await;
+}
+
+/// A refresh the server refuses with an OAuth error asks for a new sign-in
+/// (the AUTH exit code); a server-side outage is a retryable general failure.
+#[tokio::test]
+async fn a_refused_refresh_asks_for_a_new_login_and_an_outage_says_retry() {
+    use wiremock::matchers::{method, path};
+    for (status, code, exit) in [
+        (401, "access_denied", 3),
+        (400, "invalid_grant", 3),
+        (401, "invalid_client", 3),
+        (400, "unauthorized_client", 3),
+        (503, "temporarily_unavailable", 1),
+        (500, "server_error", 1),
+    ] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        wiremock::Mock::given(method("POST"))
+            .and(path("/oauth_token.do"))
+            .respond_with(wiremock::ResponseTemplate::new(status).set_body_json(
+                if code == "access_denied" {
+                    // ServiceNow's answer to an expired or revoked refresh token.
+                    serde_json::json!({ "error": "server_error", "error_description": code })
+                } else {
+                    serde_json::json!({ "error": code })
+                },
+            ))
+            .mount(&server)
+            .await;
+        rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+        migrate_oauth(&rig);
+        let output = rig.run(
+            &["auth", "status", "--profile", &rig.profile, "-o", "json"],
+            "",
+        );
+        let text = message(&output);
+        assert_eq!(output.status.code(), Some(exit), "{code}: {text}");
+        assert!(text.contains(code), "{code}: {text}");
+        assert_eq!(text.contains("retry"), exit == 1, "{code}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn an_oauth_sign_in_without_a_refresh_token_asks_for_a_new_login() {
+    let rig = Rig::new();
+    let server = token_server("unused", 0).await;
+    rig.seed_legacy_oauth(&server, None, "client-1");
+    migrate_oauth(&rig);
+
+    let output = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    let text = message(&output);
+    assert!(text.contains("no refresh token is available"), "{text}");
+    assert!(text.contains("auth login"), "{text}");
+    assert!(!text.contains("retry"), "{text}");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn a_changed_oauth_client_id_is_refused_without_a_request() {
+    let rig = Rig::new();
+    let server = token_server("unused", 0).await;
+    rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+    migrate_oauth(&rig);
+    let edited = rig.config().replace("client-1", "client-2");
+    std::fs::write(rig.config_path(), edited).unwrap();
+
+    let output = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    assert!(
+        message(&output).contains("sign in again"),
+        "{}",
+        message(&output)
+    );
+    server.verify().await;
+}
+
+fn with_marker(rig: &Rig, marker: &str) {
+    let edited = rig.config().replace(
+        "credential_store = \"file\"",
+        &format!("credential_store = \"{marker}\""),
+    );
+    assert!(edited.contains(marker), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+}
+
+#[tokio::test]
+async fn an_unknown_marker_fails_every_credential_command_and_an_env_secret_still_works() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    with_marker(&rig, "from-the-future");
+
+    for args in [
+        vec!["auth", "status"],
+        vec!["auth", "logout"],
+        vec!["incident", "list"],
+        vec!["doctor"],
+    ] {
+        let mut full = args.clone();
+        full.extend(["--profile", rig.profile.as_str()]);
+        let output = rig.run(&full, "");
+        let text = message(&output);
+        assert!(!output.status.success(), "{args:?}: {text}");
+        assert!(
+            text.contains("unknown credential_store `from-the-future`"),
+            "{args:?}: {text}"
+        );
+    }
+    assert!(rig.config().contains(SECRET), "the legacy secret must stay");
+
+    expect_auth(&server, &basic_header("alice", "env-secret"), 1).await;
+    let output = rig.run_with(
+        &["auth", "status", "--profile", &rig.profile, "-o", "json"],
+        "",
+        &[("SERVICENOW_PASSWORD", "env-secret")],
+    );
+    assert!(output.status.success(), "{}", message(&output));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn logout_of_an_enrolled_profile_with_an_unknown_marker_follows_the_record() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let edited = rig.config().replace(
+        "credential_store = \"dpapi\"",
+        "credential_store = \"from-the-future\"",
+    );
+    assert!(edited.contains("from-the-future"), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert_eq!(rig.entries(), 0);
+    assert!(!rig.records().contains(&rig.profile), "{}", rig.records());
+    assert!(
+        !rig.config().contains("from-the-future"),
+        "{}",
+        rig.config()
+    );
+}
+
+#[tokio::test]
+async fn profile_remove_with_an_unknown_marker_warns_and_removes_the_profile() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    with_marker(&rig, "from-the-future");
+
+    let output = rig.run(&["profile", "remove", &rig.profile, "--yes"], "");
+    assert!(output.status.success(), "{}", message(&output));
+    assert!(
+        message(&output).contains("from-the-future"),
+        "{}",
+        message(&output)
+    );
+    assert!(!rig.config().contains("[profiles."), "{}", rig.config());
+}
+
+#[tokio::test]
+async fn logout_of_a_plaintext_profile_removes_the_inline_secret() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let init = rig.init_basic(&server, "plaintext", SECRET);
+    assert!(init.status.success(), "{}", message(&init));
+    assert!(rig.config().contains(SECRET));
+
+    let output = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(output.status.success(), "{}", message(&output));
+    assert!(!rig.config().contains(SECRET), "{}", rig.config());
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(
+        message(&status).contains("No password configured"),
+        "{}",
+        message(&status)
+    );
+}
+
+#[tokio::test]
+async fn status_reports_the_source_of_every_store_marker() {
+    let cases = [
+        ("plaintext", "config-file"),
+        ("keyring", "os-keychain"),
+        ("dpapi", "wsl-dpapi"),
+    ];
+    for (store, source) in cases {
+        let rig = Rig::new();
+        let server = user_server().await;
+        let init = rig.init_basic(&server, store, SECRET);
+        assert!(init.status.success(), "{store}: {}", message(&init));
+        let status = rig.run(
+            &["auth", "status", "--profile", &rig.profile, "-o", "json"],
+            "",
+        );
+        assert!(status.status.success(), "{store}: {}", message(&status));
+        let report = json(&status);
+        assert_eq!(report["credentialStore"], source, "{store}");
+        assert_eq!(report["insideGuarantee"], store == "dpapi", "{store}");
+        assert_eq!(
+            report["plaintextLocations"].as_array().unwrap().len(),
+            usize::from(store == "plaintext"),
+            "{store}"
+        );
+    }
+}
+
+fn make_foreign(rig: &Rig) {
+    let edited = rig
+        .records()
+        .lines()
+        .map(|line| {
+            if line.starts_with("uid = ") {
+                "uid = 7777"
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(edited.contains("uid = 7777"), "{edited}");
+    std::fs::write(rig.records_path(), edited).unwrap();
+}
+
+#[tokio::test]
+async fn a_record_of_another_user_is_not_usable_here_and_sends_nothing() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    make_foreign(&rig);
+    server.reset().await;
+
+    let output = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    let text = message(&output);
+    assert!(text.contains("7777"), "{text}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn signing_in_over_a_foreign_record_replaces_it() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    make_foreign(&rig);
+
+    let again = rig.init_basic(&server, "dpapi", "second-secret");
+    assert!(again.status.success(), "{}", message(&again));
+    assert!(!rig.records().contains("uid = 7777"), "{}", rig.records());
+    expect_auth(&server, &basic_header("alice", "second-secret"), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn switching_away_from_and_logging_out_of_a_foreign_record_retire_it() {
+    for action in ["switch", "logout"] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+        make_foreign(&rig);
+        let output = if action == "switch" {
+            rig.init_basic(&server, "plaintext", "plain-secret")
+        } else {
+            rig.run(&["auth", "logout", "--profile", &rig.profile], "")
+        };
+        assert!(output.status.success(), "{action}: {}", message(&output));
+        assert!(
+            !rig.records_path().exists() || !rig.records().contains(&rig.profile),
+            "{action}: {}",
+            rig.records()
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_store_preflight_asks_for_no_secret_and_sends_nothing() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    // Without --secret-stdin and without a terminal, reading the password
+    // would fail with a prompt error; the store error must come first.
+    let output = rig.run_with(
+        &[
+            "auth",
+            "login",
+            &rig.profile,
+            "--instance",
+            &server.uri(),
+            "--method",
+            "basic",
+            "--username",
+            "alice",
+            "--credential-store",
+            "dpapi",
+        ],
+        "",
+        &[("DPAPI_FAKE_FAULT", "exit-before-handshake")],
+    );
+    assert!(!output.status.success());
+    let text = message(&output);
+    assert!(text.contains("--credential-store plaintext"), "{text}");
+    assert!(!text.to_lowercase().contains("password"), "{text}");
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(!rig.config_path().exists());
+}
+
+#[tokio::test]
+async fn profile_remove_retires_the_record_and_the_entry_and_reports_an_orphan_otherwise() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let removed = rig.run(&["profile", "remove", &rig.profile, "--yes"], "");
+    assert!(removed.status.success(), "{}", message(&removed));
+    assert_eq!(rig.entries(), 0);
+    assert!(!rig.records().contains(&rig.profile), "{}", rig.records());
+
+    // A record whose profile is gone is reported by the status of another.
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let other = rig.run(
+        &[
+            "init",
+            "--profile",
+            "other",
+            "--instance",
+            &server.uri(),
+            "--method",
+            "basic",
+            "--username",
+            "alice",
+            "--secret-stdin",
+            "--credential-store",
+            "plaintext",
+        ],
+        "other-pw\n",
+    );
+    assert!(other.status.success(), "{}", message(&other));
+    let mut config: toml::Table = rig.config().parse().unwrap();
+    config["profiles"]
+        .as_table_mut()
+        .unwrap()
+        .remove(&rig.profile);
+    std::fs::write(rig.config_path(), toml::to_string(&config).unwrap()).unwrap();
+    let status = rig.run(&["auth", "status", "--profile", "other", "-o", "json"], "");
+    assert!(status.status.success(), "{}", message(&status));
+    assert_eq!(
+        json(&status)["orphanedRecords"],
+        serde_json::json!([rig.profile])
+    );
+}
+
+fn seed_browser(rig: &Rig, server: &wiremock::MockServer) {
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"browser\"\nusername = \"alice\"\ncredential_store = \"file\"\n\n[profiles.{p}.credential]\nkind = \"browser\"\ncookie = \"JSESSIONID=initial-session\"\nuser_token = \"synthetic-user-token\"\n",
+            p = rig.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+}
+
+async fn rotating_server(delay_ms: u64, cookie_in: &str, calls: u64) -> wiremock::MockServer {
+    use wiremock::matchers::{header, method, path};
+    let server = user_server().await;
+    server.reset().await;
+    wiremock::Mock::given(method("GET"))
+        .and(path("/api/now/table/incident"))
+        .and(header("cookie", cookie_in))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_delay(std::time::Duration::from_millis(delay_ms))
+                .insert_header("set-cookie", "JSESSIONID=rotated-session; Path=/; HttpOnly")
+                .set_body_json(serde_json::json!({"result": []})),
+        )
+        .expect(calls)
+        .mount(&server)
+        .await;
+    server
+}
+
+#[tokio::test]
+async fn a_dpapi_browser_profile_persists_a_rotated_cookie() {
+    let rig = Rig::new();
+    let server = rotating_server(0, "JSESSIONID=initial-session", 1).await;
+    seed_browser(&rig, &server);
+    let migrated = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrated.status.success(), "{}", message(&migrated));
+
+    let first = rig.run(&["--profile", &rig.profile, "incidents", "list"], "");
+    assert!(first.status.success(), "{}", message(&first));
+    server.verify().await;
+
+    // The next command sends the rotated cookie.
+    server.reset().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/now/table/incident"))
+        .and(wiremock::matchers::header(
+            "cookie",
+            "JSESSIONID=rotated-session",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"result": []})),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    // A different limit keeps the first answer out of the response cache.
+    let second = rig.run(
+        &[
+            "--profile",
+            &rig.profile,
+            "incidents",
+            "list",
+            "--limit",
+            "2",
+        ],
+        "",
+    );
+    assert!(second.status.success(), "{}", message(&second));
+    server.verify().await;
+    assert!(!rig.config().contains("rotated-session"));
+}
+
+#[tokio::test]
+async fn a_rotated_cookie_is_not_saved_over_a_sign_in_that_changed_meanwhile() {
+    let rig = Rig::new();
+    let server = rotating_server(1500, "JSESSIONID=initial-session", 1).await;
+    seed_browser(&rig, &server);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+
+    let list = rig.spawn(&["--profile", &rig.profile, "incidents", "list"], "", &[]);
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let logout = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(logout.status.success(), "{}", message(&logout));
+    let list = list.wait();
+    assert!(list.status.success(), "{}", message(&list));
+    assert_eq!(
+        rig.entries(),
+        0,
+        "the rotated cookie must not resurrect the entry"
+    );
+}
+
+/// Runs the `auth login` command an advice message names, with `value` for
+/// its placeholder and the secret on stdin.
+fn run_advised_login(
+    rig: &Rig,
+    advice: &str,
+    placeholder: &str,
+    value: &str,
+) -> std::process::Output {
+    let command = advice
+        .split('`')
+        .find(|part| part.starts_with("servicenow ") && part.contains(" auth login"))
+        .unwrap_or_else(|| panic!("no auth login command in: {advice}"));
+    assert!(command.contains(placeholder), "{command}");
+    let command = command.replace(placeholder, value);
+    assert!(
+        !command.contains('<'),
+        "only the missing field may be left to fill in: {command}"
+    );
+    let mut args: Vec<&str> = command.split_whitespace().skip(1).collect();
+    args.push("--secret-stdin");
+    rig.run(&args, &format!("{SECRET}\n"))
+}
+
+#[tokio::test]
+async fn migration_advice_for_a_missing_field_enrolls_the_profile_as_printed() {
+    for (field, placeholder, value) in [("username", "<name>", "alice"), ("instance", "<url>", "")]
+    {
+        let rig = Rig::new();
+        let server = user_server().await;
+        rig.seed_legacy(&server, Some("file"), SECRET);
+        let line = rig
+            .config()
+            .lines()
+            .find(|line| line.starts_with(&format!("{field} =")))
+            .unwrap()
+            .to_owned();
+        let edited = rig.config().replacen(&format!("{line}\n"), "", 1);
+        std::fs::write(rig.config_path(), edited).unwrap();
+        let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+        assert_eq!(output.status.code(), Some(2), "{}", message(&output));
+        let value = if value.is_empty() {
+            server.uri()
+        } else {
+            value.to_owned()
+        };
+        let login = run_advised_login(&rig, &message(&output), placeholder, &value);
+        assert!(login.status.success(), "{field}: {}", message(&login));
+        assert_eq!(rig.entries(), 1, "{field}: the advised login must enroll");
+        expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+        let verify = rig.run(
+            &["auth", "verify", "--profile", &rig.profile, "--online"],
+            "",
+        );
+        assert!(verify.status.success(), "{field}: {}", message(&verify));
+    }
+}
+
+#[tokio::test]
+async fn running_the_migration_advice_keeps_a_read_only_profile_read_only() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let edited = rig
+        .config()
+        .replacen("username = \"alice\"\n", "read_only = true\n", 1);
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert_eq!(output.status.code(), Some(2), "{}", message(&output));
+    let login = run_advised_login(&rig, &message(&output), "<name>", "alice");
+    assert!(login.status.success(), "{}", message(&login));
+    assert!(
+        rig.config().contains("read_only = true"),
+        "{}",
+        rig.config()
+    );
+}
+
+#[tokio::test]
+async fn a_new_profile_name_that_reads_as_an_option_is_refused() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    for command in [&["auth", "login"][..], &["init"][..]] {
+        let mut args = vec!["--profile=-new"];
+        args.extend_from_slice(command);
+        let uri = server.uri();
+        args.extend_from_slice(&[
+            "--instance",
+            &uri,
+            "--method",
+            "basic",
+            "--username",
+            "alice",
+            "--secret-stdin",
+            "--credential-store",
+            "plaintext",
+        ]);
+        let output = rig.run(&args, &format!("{SECRET}\n"));
+        assert_eq!(output.status.code(), Some(2), "{}", message(&output));
+        assert!(
+            message(&output).contains("cannot start with '-'"),
+            "{}",
+            message(&output)
+        );
+        assert!(
+            !rig.config_path().exists() || !rig.config().contains("-new"),
+            "nothing is saved"
+        );
+    }
+    assert!(
+        server.received_requests().await.unwrap().is_empty(),
+        "the name is refused before any sign-in request"
+    );
+}
+
+#[tokio::test]
+async fn running_the_verify_advice_keeps_the_profile_store_and_name() {
+    for (name, method) in [
+        ("w", "auth_type = \"bearer\"\ntoken"),
+        ("-w", "auth_type = \"bearer\"\ntoken"),
+        (
+            "w",
+            "auth_type = \"basic\"\nusername = \"-alice\"\npassword",
+        ),
+    ] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        std::fs::create_dir_all(rig.config_dir()).unwrap();
+        std::fs::write(
+            rig.config_path(),
+            format!(
+                "[profiles.{name}]\n{method} = \"{SECRET}\"\nread_only = true\ncredential_store = \"plaintext\"\n"
+            ),
+        )
+        .unwrap();
+        let verify = rig.run(&["auth", "verify", &format!("--profile={name}")], "");
+        assert_eq!(
+            verify.status.code(),
+            Some(2),
+            "{name}: {}",
+            message(&verify)
+        );
+        let login = run_advised_login(&rig, &message(&verify), "<url>", &server.uri());
+        assert!(login.status.success(), "{name}: {}", message(&login));
+        let config = rig.config();
+        assert!(
+            config.contains(&format!("[profiles.{name}]")),
+            "{name}: {config}"
+        );
+        assert!(
+            config.contains("credential_store = \"plaintext\""),
+            "{name}: {config}"
+        );
+        assert!(config.contains("read_only = true"), "{name}: {config}");
+    }
+}
+
+#[tokio::test]
+async fn migration_advice_never_echoes_credentials_in_the_saved_instance() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let edited = rig
+        .config()
+        .replacen(&server.uri(), "https://u:urlpw@host.example.com", 1)
+        .replacen("username = \"alice\"\n", "", 1);
+    assert!(edited.contains("u:urlpw@"), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert_eq!(output.status.code(), Some(2), "{}", message(&output));
+    let text = message(&output);
+    assert!(!text.contains("urlpw"), "{text}");
+    assert!(text.contains("--instance=<url>"), "{text}");
+}
+
+#[tokio::test]
+async fn migration_of_a_profile_missing_a_binding_field_names_the_field() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let edited = rig.config().replacen("username = \"alice\"\n", "", 1);
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    assert!(
+        message(&output).contains("records no username"),
+        "{}",
+        message(&output)
+    );
+    assert_eq!(rig.entries(), 0);
+
+    let rig = Rig::new();
+    let server = token_server("unused", 0).await;
+    rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+    let edited = rig.config().replace("client_id = \"client-1\"\n", "");
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    assert!(
+        message(&output).contains("records no client_id"),
+        "{}",
+        message(&output)
+    );
+    assert_eq!(rig.entries(), 0);
+}
+
+#[tokio::test]
+async fn a_legacy_password_wins_over_an_inline_credential_when_both_are_set() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), "inline-pw");
+    let edited = rig.config().replacen(
+        "username = \"alice\"\n",
+        "username = \"alice\"\npassword = \"legacy-pw\"\n",
+        1,
+    );
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(output.status.success(), "{}", message(&output));
+
+    expect_auth(&server, &basic_header("alice", "legacy-pw"), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    server.verify().await;
+}
+
+/// `Config::load` trims the profile's identity fields, so the migrated
+/// record must hold them trimmed too, or every later command refuses it.
+#[tokio::test]
+async fn migrating_a_profile_with_a_padded_username_keeps_it_usable() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let padded = rig
+        .config()
+        .replacen("username = \"alice\"\n", "username = \" alice \"\n", 1);
+    std::fs::write(rig.config_path(), padded).unwrap();
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    assert!(!rig.records().contains(" alice "), "{}", rig.records());
+
+    for args in [
+        vec!["auth", "status", "--offline", "--profile", &rig.profile],
+        vec!["auth", "verify", "--profile", &rig.profile],
+    ] {
+        let output = rig.run(&args, "");
+        assert!(output.status.success(), "{args:?}: {}", message(&output));
+    }
+    expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    server.verify().await;
+}
+
+/// The host check of a keyring, plaintext or legacy profile compares the
+/// trimmed values `Config::load` uses, so a padded username in a
+/// hand-edited config keeps working as before.
+#[tokio::test]
+async fn a_plaintext_profile_with_a_padded_username_still_signs_in() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(
+        rig.init_basic(&server, "plaintext", SECRET)
+            .status
+            .success()
+    );
+    let edited = rig
+        .config()
+        .replacen("username = \"alice\"\n", "username = \" alice \"\n", 1);
+    assert_ne!(edited, rig.config());
+    std::fs::write(rig.config_path(), edited).unwrap();
+    expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    server.verify().await;
+}
+
+/// Online `doctor` reports its checks, then fails with the credential's own
+/// error, so its exit code and kind are those of any other command.
+#[tokio::test]
+async fn doctor_for_a_profile_without_a_credential_exits_with_the_input_code() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"https://example.com\"\nauth_type = \"basic\"\nusername = \"alice\"\ncredential_store = \"plaintext\"\n",
+            p = rig.profile
+        ),
+    )
+    .unwrap();
+    let output = rig.run(&["doctor", "--profile", &rig.profile, "-o", "json"], "");
+    assert_eq!(output.status.code(), Some(2), "{}", message(&output));
+    assert_eq!(json(&output)["ok"], false, "{}", stdout(&output));
+}
+
+/// Answering "no" at the OAuth client-ID prompt saves a credential-free
+/// draft, except over a profile that has a sign-in: the draft would only
+/// lose it, so the profile is left as it was.
+#[tokio::test]
+async fn an_oauth_draft_over_a_signed_in_profile_keeps_the_sign_in() {
+    for store in ["dpapi", "plaintext"] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        assert!(rig.init_basic(&server, store, SECRET).status.success());
+        let config = rig.config();
+        let records = rig.records_path().exists().then(|| rig.records());
+        let entries = rig.entries();
+
+        let output = rig.run_in_terminal(
+            &[
+                "auth",
+                "login",
+                &rig.profile,
+                "--instance",
+                &server.uri(),
+                "--method",
+                "oauth",
+            ],
+            "n\n",
+        );
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(
+            text.contains("keeps its current sign-in"),
+            "{store}: {text}"
+        );
+        assert_eq!(rig.config(), config, "{store}");
+        assert_eq!(
+            rig.records_path().exists().then(|| rig.records()),
+            records,
+            "{store}"
+        );
+        assert_eq!(rig.entries(), entries, "{store}");
+
+        expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+        let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+        assert!(status.status.success(), "{store}: {}", message(&status));
+        server.verify().await;
+    }
+}
+
+/// A pre-0.2 profile keeps its secret in a top-level `password` or `token`
+/// field, which is a sign-in too: answering "no" at the client-ID prompt
+/// must not save a draft over it.
+#[tokio::test]
+async fn an_oauth_draft_over_a_legacy_inline_secret_keeps_it() {
+    for (auth_type, field) in [("basic", "password"), ("bearer", "token")] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        std::fs::create_dir_all(rig.config_dir()).unwrap();
+        std::fs::write(
+            rig.config_path(),
+            format!(
+                "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"{auth_type}\"\nusername = \"alice\"\n{field} = \"{SECRET}\"\n",
+                p = rig.profile,
+                uri = server.uri(),
+            ),
+        )
+        .unwrap();
+        let config = rig.config();
+
+        let output = rig.run_in_terminal(
+            &[
+                "auth",
+                "login",
+                &rig.profile,
+                "--instance",
+                &server.uri(),
+                "--method",
+                "oauth",
+            ],
+            "n\n",
+        );
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(
+            text.contains("keeps its current sign-in"),
+            "{field}: {text}"
+        );
+        assert_eq!(rig.config(), config, "{field}");
+        assert_eq!(rig.entries(), 0, "{field}");
+    }
+}
+
+/// `[default]` may hold a secret without an instance, which
+/// `SERVICENOW_INSTANCE` or `--instance` then supplies. A declined OAuth setup
+/// keeps it, and `auth logout` finds and removes it.
+#[tokio::test]
+async fn an_instance_less_default_section_with_a_secret_is_a_sign_in() {
+    for (auth_type, field) in [("basic", "password"), ("bearer", "token")] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        std::fs::create_dir_all(rig.config_dir()).unwrap();
+        std::fs::write(
+            rig.config_path(),
+            format!(
+                "[default]\nauth_type = \"{auth_type}\"\nusername = \"alice\"\n{field} = \"{SECRET}\"\n"
+            ),
+        )
+        .unwrap();
+        let config = rig.config();
+
+        let output = rig.run_in_terminal(
+            &[
+                "auth",
+                "login",
+                "--instance",
+                &server.uri(),
+                "--method",
+                "oauth",
+            ],
+            "n\n",
+        );
+        let text = format!("{}{}", stdout(&output), stderr(&output));
+        assert!(
+            text.contains("keeps its current sign-in"),
+            "{field}: {text}"
+        );
+        assert_eq!(rig.config(), config, "{field}");
+
+        let logout = rig.run(
+            &["auth", "logout", "--profile", "default", "-o", "json"],
+            "",
+        );
+        assert!(logout.status.success(), "{field}: {}", message(&logout));
+        assert!(!rig.config().contains(SECRET), "{field}: {}", rig.config());
+    }
+}
+
+#[tokio::test]
+async fn an_instance_less_default_section_is_listed_and_verify_names_the_fix() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "[default]\nauth_type = \"basic\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let list = rig.run(&["profile", "list", "-o", "json"], "");
+    assert!(list.status.success(), "{}", message(&list));
+    let rows = json(&list)["result"].as_array().cloned().unwrap();
+    let names: Vec<&str> = rows
+        .iter()
+        .map(|row| row["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["default"], "{}", stdout(&list));
+
+    let unknown = rig.run(&["--profile", "nope", "auth", "status"], "");
+    assert!(
+        message(&unknown).contains("Available: default"),
+        "the available profiles must name default: {}",
+        message(&unknown)
+    );
+
+    let verify = rig.run(&["auth", "verify", "--profile", "default"], "");
+    assert_eq!(verify.status.code(), Some(2), "{}", message(&verify));
+    let login = run_advised_login(&rig, &message(&verify), "<url>", &server.uri());
+    assert!(login.status.success(), "{}", message(&login));
+    expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+    let verify = rig.run(&["auth", "verify", "--profile", "default", "--online"], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+}
+
+#[tokio::test]
+async fn an_oauth_draft_for_a_profile_without_a_sign_in_is_saved() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let output = rig.run_in_terminal(
+        &[
+            "auth",
+            "login",
+            &rig.profile,
+            "--instance",
+            &server.uri(),
+            "--method",
+            "oauth",
+        ],
+        "n\n",
+    );
+    let text = format!("{}{}", stdout(&output), stderr(&output));
+    assert!(text.contains("no credential was stored"), "{text}");
+    assert!(
+        rig.config().contains("auth_type = \"oauth\""),
+        "{}",
+        rig.config()
+    );
+    assert_eq!(rig.entries(), 0);
+}
+
+#[tokio::test]
+async fn a_switch_from_a_migrated_dpapi_profile_to_keyring_with_a_failing_record_removal_leaves_no_plaintext()
+ {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    assert!(
+        rig.config().contains(SECRET),
+        "the legacy copy remains after migration"
+    );
+
+    let out = rig.run_with(
+        &login_args(&rig, &server.uri(), "keyring"),
+        "keyring-pw\n",
+        &[("SERVICENOW_TEST_WRITE_FAULT", RECORD_WRITE_FAILS)],
+    );
+    assert!(!out.status.success(), "{}", message(&out));
+    assert!(
+        message(&out).contains("record could not be removed"),
+        "{}",
+        message(&out)
+    );
+    assert!(!rig.config().contains(SECRET), "{}", rig.config());
+
+    // The encrypted entry and its record stay, and they are what the next
+    // command authenticates with.
+    assert_eq!(rig.entries(), 1);
+    let next = rig.run(
+        &["auth", "status", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    assert!(next.status.success(), "{}", message(&next));
+    assert_eq!(json(&next)["credentialStore"], "wsl-dpapi");
+}
+
+async fn mount_incidents(server: &wiremock::MockServer) {
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/now/table/incident"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({"result": []})),
+        )
+        .mount(server)
+        .await;
+}
+
+fn check<'a>(report: &'a serde_json::Value, name: &str) -> &'a serde_json::Value {
+    report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} check in {report}"))
+}
+
+#[tokio::test]
+async fn doctor_checks_the_store_of_an_enrolled_profile_and_reports_a_broken_bridge() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    mount_incidents(&server).await;
+    let args = ["doctor", "--profile", rig.profile.as_str(), "-o", "json"];
+
+    let healthy = rig.run(&args, "");
+    assert!(healthy.status.success(), "{}", message(&healthy));
+    assert_eq!(check(&json(&healthy), "dpapi_store")["ok"], true);
+
+    let broken = rig.run_with(&args, "", &[("DPAPI_FAKE_FAULT", "exit-before-handshake")]);
+    assert!(!broken.status.success(), "{}", message(&broken));
+    assert_eq!(check(&json(&broken), "dpapi_store")["ok"], false);
+
+    // A failing store probe alone, with the credential still readable, fails
+    // the report and the exit code.
+    let probe = rig.run_with(&args, "", &[("DPAPI_FAKE_FAULT", "probe=error:io")]);
+    let report = json(&probe);
+    assert_eq!(check(&report, "credentials")["ok"], true, "{report}");
+    assert_eq!(check(&report, "dpapi_store")["ok"], false, "{report}");
+    assert_eq!(report["ok"], false, "{report}");
+    assert!(!probe.status.success(), "{}", message(&probe));
+
+    // A profile outside the store has no such check.
+    let other = Rig::new();
+    let plain = user_server().await;
+    assert!(
+        other
+            .init_basic(&plain, "plaintext", SECRET)
+            .status
+            .success()
+    );
+    mount_incidents(&plain).await;
+    let report = json(&other.run(&["doctor", "--profile", &other.profile, "-o", "json"], ""));
+    assert!(
+        report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["name"] != "dpapi_store")
+    );
+}
+
+#[tokio::test]
+async fn a_config_lock_timeout_is_retryable_and_changes_nothing() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    let holder = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(rig.config_dir().join("config.lock"))
+        .unwrap();
+    holder.lock().unwrap();
+
+    let started = std::time::Instant::now();
+    let output = rig.run(&login_args(&rig, &server.uri(), "plaintext"), "pw\n");
+    assert!(started.elapsed() >= std::time::Duration::from_secs(9));
+    assert!(!output.status.success());
+    let text = message(&output);
+    assert!(
+        text.contains("another servicenow process is changing the configuration"),
+        "{text}"
+    );
+    assert!(text.contains("retry"), "{text}");
+    assert!(!rig.config_path().exists());
+}
+
+#[tokio::test]
+async fn a_bearer_sign_in_is_stored_at_its_limit_and_refused_above_it() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let bearer = |rig: &Rig, token: String| {
+        let uri = server.uri();
+        rig.run(
+            &[
+                "auth",
+                "login",
+                &rig.profile,
+                "--instance",
+                &uri,
+                "--method",
+                "bearer",
+                "--secret-stdin",
+                "--credential-store",
+                "dpapi",
+            ],
+            &format!("{token}\n"),
+        )
+    };
+    let refused = bearer(&rig, "t".repeat(16 * 1024));
+    assert!(!refused.status.success());
+    assert!(
+        message(&refused).contains("16 KiB"),
+        "{}",
+        message(&refused)
+    );
+    assert_eq!(rig.entries(), 0);
+
+    let stored = bearer(&rig, "t".repeat(16 * 1024 - 64));
+    assert!(stored.status.success(), "{}", message(&stored));
+    assert_eq!(rig.entries(), 1);
+}
+
+#[tokio::test]
+async fn a_legacy_secret_over_the_limit_is_not_migrated() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), &"p".repeat(5000));
+    let before = std::fs::read(rig.config_path()).unwrap();
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    assert!(message(&output).contains("4 KiB"), "{}", message(&output));
+    assert_eq!(rig.entries(), 0);
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+}
+
+#[tokio::test]
+async fn a_refreshed_oauth_bundle_over_the_limit_is_refused_and_the_entry_kept() {
+    use wiremock::matchers::{method, path};
+    let rig = Rig::new();
+    let server = user_server().await;
+    wiremock::Mock::given(method("POST"))
+        .and(path("/oauth_token.do"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "a".repeat(33 * 1024),
+                "refresh_token": "new-refresh",
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })),
+        )
+        .mount(&server)
+        .await;
+    rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+    migrate_oauth(&rig);
+    let before = rig.entry_bytes();
+
+    let output = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(!output.status.success());
+    assert!(message(&output).contains("32 KiB"), "{}", message(&output));
+    assert_eq!(rig.entry_bytes(), before);
+}
+
+/// On WSL the first credential load of a legacy `file` profile migrates it.
+/// `WSL_INTEROP` makes the CLI treat the Linux host as WSL.
+#[cfg(target_os = "linux")]
+mod on_wsl {
+    use super::*;
+
+    fn wsl_env(rig: &Rig) -> [(&'static str, String); 1] {
+        let marker = rig.config_dir().parent().unwrap().join("wsl-interop");
+        std::fs::write(&marker, b"").unwrap();
+        [("WSL_INTEROP", marker.to_string_lossy().into_owned())]
+    }
+
+    fn with<'a>(env: &'a [(&'static str, String)]) -> Vec<(&'a str, &'a str)> {
+        env.iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_load_of_a_legacy_file_profile_migrates_it_automatically() {
+        let rig = Rig::new();
+        let server = user_server().await;
+        rig.seed_legacy(&server, Some("file"), SECRET);
+        let env = wsl_env(&rig);
+        expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+        let output = rig.run_with(
+            &["auth", "status", "--profile", &rig.profile],
+            "",
+            &with(&env),
+        );
+        assert!(output.status.success(), "{}", message(&output));
+        assert_eq!(rig.entries(), 1);
+        assert!(rig.records().contains("wsl-dpapi"), "{}", rig.records());
+        server.verify().await;
+    }
+
+    #[tokio::test]
+    async fn a_retryable_error_during_the_automatic_migration_sends_no_request() {
+        let rig = Rig::new();
+        let server = user_server().await;
+        rig.seed_legacy(&server, Some("file"), SECRET);
+        let mut env = with(&[]).to_vec();
+        let owned = wsl_env(&rig);
+        env.extend(with(&owned));
+        env.push((
+            "DPAPI_FAKE_FAULT",
+            "get=error:busy,get_locked=error:busy,set=error:busy",
+        ));
+        let output = rig.run_with(&["auth", "status", "--profile", &rig.profile], "", &env);
+        assert!(!output.status.success());
+        assert!(message(&output).contains("retry"), "{}", message(&output));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(!rig.records_path().exists());
+    }
+
+    #[tokio::test]
+    async fn auto_selects_the_dpapi_store() {
+        let rig = Rig::new();
+        let server = user_server().await;
+        let env = wsl_env(&rig);
+        let output = rig.run_with(
+            &[
+                "init",
+                "--profile",
+                &rig.profile,
+                "--instance",
+                &server.uri(),
+                "--method",
+                "basic",
+                "--username",
+                "alice",
+                "--secret-stdin",
+            ],
+            &format!("{SECRET}\n"),
+            &with(&env),
+        );
+        assert!(output.status.success(), "{}", message(&output));
+        assert!(rig.records().contains("wsl-dpapi"), "{}", rig.records());
+        assert!(!rig.config().contains(SECRET));
+    }
+
+    /// A WSL kernel without `WSL_DISTRO_NAME` (cron, `sudo`, a container)
+    /// cannot bind the DPAPI store, so the CLI treats it as plain Linux: a
+    /// legacy profile keeps working as before, without migrating or
+    /// launching the bridge.
+    #[tokio::test]
+    async fn without_a_distro_name_a_legacy_profile_works_without_migration() {
+        let rig = Rig::new();
+        let server = user_server().await;
+        rig.seed_legacy(&server, Some("file"), SECRET);
+        let env = wsl_env(&rig);
+        expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+        let output = rig
+            .command()
+            .args(["auth", "status", "--profile", &rig.profile])
+            .envs(with(&env))
+            .env("DPAPI_FAKE_FAULT", "exit-before-handshake")
+            .env_remove("WSL_DISTRO_NAME")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{}", message(&output));
+        assert_eq!(rig.entries(), 0);
+        assert!(!rig.records_path().exists());
+        assert!(rig.config().contains(SECRET), "{}", rig.config());
+        server.verify().await;
+    }
+}
+
+/// Every canary found anywhere under the rig's tree except the fake store,
+/// whose mask is not encryption. The entry lock files live under the passwd
+/// home, outside this tree, and hold no data.
+fn canaries_found(rig: &Rig, canaries: &[&str]) -> Vec<(String, std::path::PathBuf)> {
+    let root = rig.config_dir().parent().unwrap().to_path_buf();
+    let store = rig.store_dir();
+    let mut found = Vec::new();
+    for file in dpapi_store::test_support::files_under(&root).unwrap() {
+        if file.starts_with(&store) {
+            continue;
+        }
+        let bytes = std::fs::read(&file).unwrap();
+        for canary in canaries {
+            if !dpapi_store::test_support::canary_encodings(&bytes, canary.as_bytes()).is_empty() {
+                found.push(((*canary).to_string(), file.clone()));
+            }
+        }
+    }
+    found
+}
+
+#[tokio::test]
+async fn no_canary_secret_reaches_disk_outside_the_store_after_dpapi_sign_ins_and_refreshes() {
+    const BASIC: &str = "canary-basic-4f9a1c";
+    const BEARER: &str = "canary-bearer-7b2e55";
+    const OLD_REFRESH: &str = "canary-old-refresh-91d3e0";
+    const NEW_ACCESS: &str = "canary-new-access-0c6a47";
+    const NEW_REFRESH: &str = "canary-new-refresh-e83b12";
+    const COOKIE: &str = "canary-cookie-5d0f9a";
+    const ROTATED: &str = "canary-rotated-a17c68";
+    const PLAIN: &str = "canary-plaintext-3e8b70";
+    let all = [
+        BASIC,
+        BEARER,
+        OLD_REFRESH,
+        NEW_ACCESS,
+        NEW_REFRESH,
+        COOKIE,
+        ROTATED,
+    ];
+
+    let rig = Rig::new();
+    let root = rig.config_dir().parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(root.join("home")).unwrap();
+    std::fs::create_dir_all(root.join("tmp")).unwrap();
+    let home = root.join("home").to_string_lossy().into_owned();
+    let tmp = root.join("tmp").to_string_lossy().into_owned();
+    let env = [("HOME", home.as_str()), ("TMPDIR", tmp.as_str())];
+    let server = user_server().await;
+    mount_incidents(&server).await;
+
+    // Basic and bearer sign-ins.
+    let basic = rig.run_with(
+        &login_args(&rig, &server.uri(), "dpapi"),
+        &format!("{BASIC}\n"),
+        &env,
+    );
+    assert!(basic.status.success(), "{}", message(&basic));
+    let bearer = rig.run_with(
+        &[
+            "auth",
+            "login",
+            "bearerprofile",
+            "--instance",
+            &server.uri(),
+            "--method",
+            "bearer",
+            "--secret-stdin",
+            "--credential-store",
+            "dpapi",
+        ],
+        &format!("{BEARER}\n"),
+        &env,
+    );
+    assert!(bearer.status.success(), "{}", message(&bearer));
+    assert_eq!(canaries_found(&rig, &all), vec![], "after sign-in");
+
+    // A legacy OAuth profile: the source's canary is found until it is
+    // forgotten (positive control), and the refreshed bundle never lands.
+    let oauth_rig = &rig;
+    let mut config: toml::Table = oauth_rig.config().parse().unwrap();
+    let legacy = format!(
+        "[profiles.oauthprofile]\ninstance = \"{uri}\"\nauth_type = \"oauth\"\nclient_id = \"client-1\"\ncredential_store = \"file\"\n\n[profiles.oauthprofile.credential]\nkind = \"oauth\"\naccess_token = \"old-access\"\nexpires_at = 1\nrefresh_token = \"{OLD_REFRESH}\"\n\n[profiles.browserprofile]\ninstance = \"{uri}\"\nauth_type = \"browser\"\nusername = \"alice\"\ncredential_store = \"file\"\n\n[profiles.browserprofile.credential]\nkind = \"browser\"\ncookie = \"JSESSIONID={COOKIE}\"\nuser_token = \"synthetic-user-token\"\n",
+        uri = server.uri()
+    );
+    let legacy: toml::Table = legacy.parse().unwrap();
+    for (name, value) in legacy["profiles"].as_table().unwrap() {
+        config["profiles"]
+            .as_table_mut()
+            .unwrap()
+            .insert(name.clone(), value.clone());
+    }
+    std::fs::write(rig.config_path(), toml::to_string(&config).unwrap()).unwrap();
+    let positive: Vec<String> = canaries_found(&rig, &[OLD_REFRESH, COOKIE])
+        .into_iter()
+        .map(|(canary, _)| canary)
+        .collect();
+    assert_eq!(
+        positive,
+        vec![OLD_REFRESH.to_string(), COOKIE.to_string()],
+        "the legacy source is scanned"
+    );
+
+    // An interrupted write leaves a staged copy of the config that still
+    // holds the legacy secret; forgetting the plaintext must remove it too.
+    let staged = rig.run_with(
+        &["profile", "use", &rig.profile],
+        "",
+        &[
+            env[0],
+            env[1],
+            ("SERVICENOW_TEST_WRITE_FAULT", "config.toml:leave-staged"),
+        ],
+    );
+    assert_eq!(
+        staged.status.code(),
+        Some(86),
+        "the write stops after staging"
+    );
+    let staged_copies: Vec<_> = canaries_found(&rig, &[OLD_REFRESH])
+        .into_iter()
+        .filter(|(_, path)| path.extension().is_some_and(|ext| ext == "tmp"))
+        .collect();
+    assert_eq!(staged_copies.len(), 1, "the staged copy holds the secret");
+
+    for name in ["oauthprofile", "browserprofile"] {
+        let migrated = rig.run_with(&["auth", "migrate", "--profile", name], "", &env);
+        assert!(migrated.status.success(), "{name}: {}", message(&migrated));
+        let forgotten = rig.run_with(&["auth", "forget-plaintext", "--profile", name], "", &env);
+        assert!(
+            forgotten.status.success(),
+            "{name}: {}",
+            message(&forgotten)
+        );
+    }
+    assert_eq!(canaries_found(&rig, &all), vec![], "after forget-plaintext");
+
+    // The OAuth refresh and the cookie rotation write only into the store.
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/oauth_token.do"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": NEW_ACCESS,
+                "refresh_token": NEW_REFRESH,
+                "token_type": "Bearer",
+                "expires_in": 3600
+            })),
+        )
+        .mount(&server)
+        .await;
+    let refreshed = rig.run_with(&["auth", "status", "--profile", "oauthprofile"], "", &env);
+    assert!(refreshed.status.success(), "{}", message(&refreshed));
+    server.reset().await;
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/now/table/incident"))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .insert_header(
+                    "set-cookie",
+                    format!("JSESSIONID={ROTATED}; Path=/; HttpOnly"),
+                )
+                .set_body_json(serde_json::json!({"result": []})),
+        )
+        .mount(&server)
+        .await;
+    let rotated = rig.run_with(
+        &["--profile", "browserprofile", "incidents", "list"],
+        "",
+        &env,
+    );
+    assert!(rotated.status.success(), "{}", message(&rotated));
+    assert_eq!(
+        canaries_found(&rig, &all),
+        vec![],
+        "after refresh and rotation"
+    );
+
+    // A write killed after staging leaves a staged copy of the config.
+    let killed = rig.run_with(
+        &["profile", "use", &rig.profile],
+        "",
+        &[
+            ("HOME", home.as_str()),
+            ("TMPDIR", tmp.as_str()),
+            ("SERVICENOW_TEST_WRITE_FAULT", "config.toml:leave-staged"),
+        ],
+    );
+    assert!(!killed.status.success());
+    let staged = dpapi_store::test_support::files_under(&rig.config_dir())
+        .unwrap()
+        .into_iter()
+        .any(|file| file.extension().is_some_and(|ext| ext == "tmp"));
+    assert!(staged, "a staged copy was left behind");
+    assert_eq!(canaries_found(&rig, &all), vec![], "with a staged copy");
+
+    // Logout leaves nothing either.
+    for name in [
+        rig.profile.as_str(),
+        "bearerprofile",
+        "oauthprofile",
+        "browserprofile",
+    ] {
+        let out = rig.run_with(&["auth", "logout", "--profile", name], "", &env);
+        assert!(out.status.success(), "{name}: {}", message(&out));
+    }
+    assert_eq!(canaries_found(&rig, &all), vec![], "after logout");
+
+    // Positive control: a plaintext profile's canary is found.
+    let fresh = user_server().await;
+    let plain = rig.run_with(
+        &[
+            "auth",
+            "login",
+            "plainprofile",
+            "--instance",
+            &fresh.uri(),
+            "--method",
+            "basic",
+            "--username",
+            "alice",
+            "--secret-stdin",
+            "--credential-store",
+            "plaintext",
+        ],
+        &format!("{PLAIN}\n"),
+        &env,
+    );
+    assert!(plain.status.success(), "{}", message(&plain));
+    assert_eq!(canaries_found(&rig, &[PLAIN]).len(), 1);
+}
+
+#[tokio::test]
+async fn an_enrollment_record_outranks_a_legacy_top_level_password() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), "inline-pw");
+    let edited = rig.config().replacen(
+        "username = \"alice\"\n",
+        "username = \"alice\"\npassword = \"legacy-pw\"\n",
+        1,
+    );
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let output = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(output.status.success(), "{}", message(&output));
+
+    let edited = rig.config().replace("legacy-pw", "edited-pw");
+    std::fs::write(rig.config_path(), edited).unwrap();
+    expect_auth(&server, &basic_header("alice", "legacy-pw"), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn migrate_and_forget_plaintext_refuse_an_unknown_profile_as_not_found() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    for command in ["migrate", "forget-plaintext"] {
+        let out = rig.run(&["auth", command, "--profile", "nosuch"], "");
+        assert_eq!(out.status.code(), Some(4), "{command}: {}", message(&out));
+        assert!(message(&out).contains("nosuch"), "{}", message(&out));
+    }
+    assert_eq!(rig.entries(), 0);
+    assert!(rig.config().contains(SECRET));
+}
+
+#[tokio::test]
+async fn forget_plaintext_reports_removal_only_when_a_copy_was_removed() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let first = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(first.status.success(), "{}", message(&first));
+    assert_eq!(json(&first)["plaintextRemoved"], true);
+
+    let again = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(again.status.success(), "{}", message(&again));
+    assert_eq!(json(&again)["plaintextRemoved"], false);
+    let text = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "--output",
+            "text",
+        ],
+        "",
+    );
+    assert!(
+        stdout(&text).contains("had no plaintext credential to remove"),
+        "{}",
+        stdout(&text)
+    );
+}
+
+/// A migration whose record write is not confirmed on disk leaves a record a
+/// second `auth migrate` finds, so that run changes nothing: the advice must
+/// lead to `auth verify` and `auth forget-plaintext`, and every run must
+/// report the plaintext copy that remains.
+#[tokio::test]
+async fn an_unconfirmed_migration_reports_the_remaining_copy_and_leads_to_forget_plaintext() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = ["auth", "migrate", "--profile", &rig.profile, "-o", "json"];
+    let out = rig.run_with(
+        &migrate,
+        "",
+        &[(
+            "SERVICENOW_TEST_WRITE_FAULT",
+            "enrollment.toml:not-confirmed",
+        )],
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    let report = json(&out);
+    assert_eq!(report["migrated"], true, "{report}");
+    assert_eq!(report["confirmed"], false, "{report}");
+    assert!(
+        report["plaintextLocations"]
+            .to_string()
+            .contains("config.toml"),
+        "{report}"
+    );
+    let advice = stderr(&out);
+    assert!(advice.contains("not confirmed on disk"), "{advice}");
+    assert!(
+        advice.contains(&format!("auth forget-plaintext --profile {}", rig.profile)),
+        "{advice}"
+    );
+    assert!(!advice.contains("auth migrate"), "{advice}");
+
+    let again = rig.run(&migrate, "");
+    assert!(again.status.success(), "{}", message(&again));
+    let report = json(&again);
+    assert_eq!(report["migrated"], false, "{report}");
+    assert!(
+        report["confirmed"].is_null(),
+        "nothing was written: {report}"
+    );
+    assert!(
+        report["plaintextLocations"]
+            .to_string()
+            .contains("config.toml"),
+        "a run that moves nothing still reports the copy: {report}"
+    );
+    let text = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(text.status.success(), "{}", message(&text));
+    assert!(
+        stdout(&text).contains(&format!(
+            "run `servicenow auth verify --profile {p}`, then `servicenow auth forget-plaintext --profile {p}`",
+            p = rig.profile
+        )),
+        "{}",
+        stdout(&text)
+    );
+    assert!(!stdout(&text).contains("not enrolled"), "{}", stdout(&text));
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let forget = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(forget.status.success(), "{}", message(&forget));
+    assert_eq!(json(&forget)["plaintextRemoved"], true);
+    assert!(!rig.config().contains(SECRET));
+
+    let after = rig.run(&migrate, "");
+    assert!(after.status.success(), "{}", message(&after));
+    let report = json(&after);
+    assert!(report["confirmed"].is_null(), "{report}");
+    assert_eq!(
+        report["plaintextLocations"],
+        serde_json::json!([]),
+        "{report}"
+    );
+}
+
+/// `auth forget-plaintext` reports whether its rewritten config is confirmed
+/// on disk.
+#[tokio::test]
+async fn forget_plaintext_reports_an_unconfirmed_config_write() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let forget = [
+        "auth",
+        "forget-plaintext",
+        "--profile",
+        &rig.profile,
+        "-o",
+        "json",
+    ];
+    let out = rig.run_with(
+        &forget,
+        "",
+        &[("SERVICENOW_TEST_WRITE_FAULT", "config.toml:not-confirmed")],
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    let report = json(&out);
+    assert_eq!(report["confirmed"], false, "{report}");
+    assert_eq!(report["plaintextRemoved"], true, "{report}");
+    assert!(
+        stderr(&out).contains("not confirmed on disk"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(
+        stderr(&out).contains(&format!(
+            "run `servicenow auth forget-plaintext --profile {}` again to confirm",
+            rig.profile
+        )),
+        "{}",
+        stderr(&out)
+    );
+    let again = rig.run(&forget, "");
+    assert!(again.status.success(), "{}", message(&again));
+    assert_eq!(json(&again)["confirmed"], true);
+}
+
+/// A profile kept in plaintext by choice is moved by signing in again, so
+/// `forget-plaintext` must not send it to `auth migrate`, which leaves it
+/// alone.
+#[tokio::test]
+async fn forget_plaintext_on_a_plaintext_by_choice_profile_advises_signing_in() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("plaintext"), SECRET);
+    let before = std::fs::read(rig.config_path()).unwrap();
+    let out = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert_eq!(out.status.code(), Some(2), "{}", message(&out));
+    let text = message(&out);
+    assert!(text.contains("plaintext by choice"), "{text}");
+    assert!(!text.contains("auth migrate"), "{text}");
+    assert_not_enrolled_next_step(&rig, &text, true);
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+
+    let migrate = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    assert!(
+        stdout(&migrate).contains("--secret-stdin"),
+        "{}",
+        stdout(&migrate)
+    );
+}
+
+/// A legacy inline password is not a stored sign-in, so `auth verify` names
+/// the legacy source instead of saying the profile is not signed in.
+#[tokio::test]
+async fn verify_names_a_legacy_inline_password() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+            p = rig.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+    let out = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert_eq!(out.status.code(), Some(2), "{}", message(&out));
+    let text = message(&out);
+    assert!(text.contains("legacy plaintext credential"), "{text}");
+    assert!(!text.contains("Not signed in"), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+}
+
+/// A secret the user changed in the config after migrating is newer than the
+/// store's copy, so forgetting the plaintext must keep it.
+#[tokio::test]
+async fn forget_plaintext_keeps_a_secret_rotated_in_the_config_after_migration() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    std::fs::write(
+        rig.config_path(),
+        rig.config().replace(SECRET, "rotated-pw-2"),
+    )
+    .unwrap();
+    let before = std::fs::read(rig.config_path()).unwrap();
+
+    let out = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert_eq!(out.status.code(), Some(2), "{}", message(&out));
+    assert!(
+        message(&out).contains("--credential-store dpapi"),
+        "{}",
+        message(&out)
+    );
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+}
+
+/// The tool rotates OAuth tokens into the store, so a refreshed sign-in's
+/// older plaintext tokens are still forgotten.
+#[tokio::test]
+async fn forget_plaintext_removes_oauth_tokens_older_than_the_refreshed_store_copy() {
+    let rig = Rig::new();
+    let server = token_server("fresh-access", 1).await;
+    rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+    migrate_oauth(&rig);
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", message(&status));
+    server.verify().await;
+
+    let out = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert_eq!(json(&out)["plaintextRemoved"], true);
+    assert!(!rig.config().contains("old-refresh"), "{}", rig.config());
+}
+
+/// An expired access token is refreshed before the online probe, so a
+/// working refresh token never reads as a failed sign-in.
+#[tokio::test]
+async fn verify_online_refreshes_an_expired_oauth_access_token_before_probing() {
+    let rig = Rig::new();
+    let server = token_server("fresh-access", 1).await;
+    rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+    migrate_oauth(&rig);
+
+    let out = rig.run(
+        &[
+            "auth",
+            "verify",
+            "--online",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert_eq!(json(&out)["identity"], "alice");
+    server.verify().await;
+    let probes: Vec<String> = server
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|request| request.url.path() == "/api/now/table/sys_user")
+        .map(|request| {
+            request
+                .headers
+                .get("authorization")
+                .map(|value| value.to_str().unwrap().to_string())
+                .unwrap_or_default()
+        })
+        .collect();
+    assert_eq!(probes, vec!["Bearer fresh-access".to_string()]);
+}
+
+/// `auth verify --online` claims the instance returned the identity, so a
+/// response without the current user fails like `auth status`, and a user
+/// without a name is reported as null.
+#[tokio::test]
+async fn verify_online_never_reports_a_made_up_identity() {
+    for (rows, identity) in [
+        (serde_json::json!([]), None),
+        (
+            serde_json::json!([{"sys_id": "0123456789abcdef0123456789abcdef"}]),
+            Some(serde_json::Value::Null),
+        ),
+    ] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+        server.reset().await;
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/now/table/sys_user"))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200)
+                    .set_body_json(serde_json::json!({ "result": rows })),
+            )
+            .mount(&server)
+            .await;
+        let out = rig.run(
+            &[
+                "auth",
+                "verify",
+                "--online",
+                "--profile",
+                &rig.profile,
+                "-o",
+                "json",
+            ],
+            "",
+        );
+        match identity {
+            None => {
+                assert_eq!(out.status.code(), Some(1), "{}", message(&out));
+                assert!(
+                    message(&out).contains("the current user was not returned"),
+                    "{}",
+                    message(&out)
+                );
+            }
+            Some(expected) => {
+                assert!(out.status.success(), "{}", message(&out));
+                assert_eq!(json(&out)["identity"], expected);
+            }
+        }
+    }
+}
+
+/// The next step `forget-plaintext` gives a profile without a DPAPI record:
+/// on a host with the DPAPI store, enrolling it (by signing in again when the
+/// plaintext is kept by choice, which migration leaves alone); elsewhere,
+/// signing in to the OS keychain, since the DPAPI store is not there.
+fn assert_not_enrolled_next_step(rig: &Rig, text: &str, by_choice: bool) {
+    let p = &rig.profile;
+    if !dpapi_platform() {
+        assert!(text.contains("only on Windows and WSL"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "`servicenow auth login {p}` to store the credential in the OS keychain"
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("auth migrate"), "{text}");
+        assert!(!text.contains("--credential-store dpapi"), "{text}");
+    } else if by_choice {
+        assert!(
+            text.contains(&format!("auth login {p} --credential-store dpapi")),
+            "{text}"
+        );
+        assert!(text.contains("--secret-stdin"), "{text}");
+    } else {
+        assert!(
+            text.contains(&format!("auth migrate --profile {p}")),
+            "{text}"
+        );
+    }
+}
+
+/// A legacy profile that was never migrated has no DPAPI record, so
+/// `forget-plaintext` refuses and names the next step this host supports.
+#[tokio::test]
+async fn forget_plaintext_on_an_unmigrated_profile_names_a_step_this_host_supports() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let before = std::fs::read(rig.config_path()).unwrap();
+    let out = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert_eq!(out.status.code(), Some(2), "{}", message(&out));
+    let text = message(&out);
+    assert!(
+        text.contains("is not enrolled in the DPAPI store"),
+        "{text}"
+    );
+    assert!(!text.contains("plaintext by choice"), "{text}");
+    assert_not_enrolled_next_step(&rig, &text, false);
+    assert_eq!(std::fs::read(rig.config_path()).unwrap(), before);
+}
+
+/// A plaintext copy left behind by an earlier writer does not make a profile
+/// enrolled, and `forget-plaintext` refuses one that is not, so `auth migrate`
+/// must not send it there before it is enrolled.
+#[tokio::test]
+async fn migrate_with_only_leftover_copies_of_an_unenrolled_profile_advises_enrolling_first() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let (holding, _) = seed_leftovers(&rig);
+    assert!(rig.init_basic(&server, "keyring", SECRET).status.success());
+    assert!(holding.exists());
+    let out = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    let text = stdout(&out);
+    assert!(text.contains(".tmpAb12Cd"), "{text}");
+    assert!(text.contains("not enrolled in the DPAPI store"), "{text}");
+    assert!(
+        text.contains(&format!(
+            "auth login {} --credential-store dpapi",
+            rig.profile
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("auth verify"), "{text}");
+    let forget = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert_eq!(forget.status.code(), Some(2), "{}", message(&forget));
+}
+
+/// `auth status` names a record whose profile is gone, and the command it
+/// gives removes the record when run as printed, without a terminal.
+#[tokio::test]
+async fn the_orphaned_record_advice_removes_the_record_as_printed() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let other = format!("{}x", rig.profile);
+    for name in [rig.profile.as_str(), other.as_str()] {
+        let out = rig.run(
+            &[
+                "init",
+                "--profile",
+                name,
+                "--instance",
+                &server.uri(),
+                "--method",
+                "basic",
+                "--username",
+                "alice",
+                "--secret-stdin",
+                "--credential-store",
+                "dpapi",
+            ],
+            &format!("{SECRET}\n"),
+        );
+        assert!(out.status.success(), "{}", message(&out));
+    }
+    let config = rig.config();
+    let start = config.find(&format!("[profiles.{other}]")).unwrap();
+    let end = config[start + 1..]
+        .find("\n[profiles.")
+        .map_or(config.len(), |at| start + 2 + at);
+    std::fs::write(
+        rig.config_path(),
+        format!("{}{}", &config[..start], &config[end..]),
+    )
+    .unwrap();
+    assert!(rig.records().contains(&other), "{}", rig.records());
+
+    let status = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "text",
+        ],
+        "",
+    );
+    let text = stdout(&status);
+    let advice = text
+        .lines()
+        .find(|line| line.contains(&format!("removed profile {other};")))
+        .unwrap_or_else(|| panic!("{text}{}", stderr(&status)));
+    let prefix = "run `";
+    let command = &advice[advice.find(prefix).unwrap() + prefix.len()..];
+    let command = &command[..command.find('`').unwrap()];
+    let args: Vec<&str> = command.split(' ').skip(1).collect();
+    let removed = rig.run(&args, "");
+    assert!(removed.status.success(), "{command}: {}", message(&removed));
+    assert!(!rig.records().contains(&other), "{}", rig.records());
+}

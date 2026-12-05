@@ -26,11 +26,13 @@ test-e2e:
 	cargo test --test e2e -- --ignored --test-threads=1 && \
 	cargo test --test e2e_leftovers -- --ignored --nocapture
 
-lint: lint-md lint-windows
+lint: lint-md
 	cargo fmt -- --check
 	cargo clippy --locked --all-targets $(FEATURES) -- -D warnings
 
-# The native Windows code paths, type-checked from any host.
+# The native Windows code paths. The target compiles C dependencies, so run it
+# on Windows (CI's Windows job) or with a host that has a Windows C toolchain;
+# WINDOWS_TARGET=x86_64-pc-windows-gnu works with mingw-w64.
 lint-windows:
 	cargo clippy --locked --all-targets --target $(WINDOWS_TARGET) -- -D warnings
 
