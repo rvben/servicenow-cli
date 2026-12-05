@@ -1,10 +1,19 @@
-.PHONY: build test test-e2e lint lint-md fmt check audit msrv release install clean release-patch release-minor release-major
+.PHONY: build test test-e2e lint lint-windows lint-md fmt check audit msrv release install clean release-patch release-minor release-major
+
+WINDOWS_TARGET := x86_64-pc-windows-msvc
+
+# The fake-bridge and test-hook code is Unix-only; Windows builds without it.
+ifeq ($(OS),Windows_NT)
+FEATURES :=
+else
+FEATURES := --features test-bridge
+endif
 
 build:
 	cargo build
 
 test:
-	cargo test --locked --all-targets
+	cargo test --locked --all-targets $(FEATURES)
 
 # Runs the ignored lifecycle suite against a Personal Developer Instance.
 # Put credentials in .env.e2e (see .env.e2e.example). Afterwards, scans the
@@ -17,9 +26,13 @@ test-e2e:
 	cargo test --test e2e -- --ignored --test-threads=1 && \
 	cargo test --test e2e_leftovers -- --ignored --nocapture
 
-lint: lint-md
+lint: lint-md lint-windows
 	cargo fmt -- --check
-	cargo clippy --locked --all-targets -- -D warnings
+	cargo clippy --locked --all-targets $(FEATURES) -- -D warnings
+
+# The native Windows code paths, type-checked from any host.
+lint-windows:
+	cargo clippy --locked --all-targets --target $(WINDOWS_TARGET) -- -D warnings
 
 lint-md:
 	uv run --locked --only-group dev rumdl check $$(git ls-files '*.md')
@@ -38,7 +51,7 @@ audit:
 msrv:
 	$(eval MSRV := $(shell sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml))
 	rustup toolchain install $(MSRV) --profile minimal >/dev/null
-	cargo +$(MSRV) check --locked --all-targets
+	cargo +$(MSRV) check --locked --all-targets $(FEATURES)
 
 check: lint test
 

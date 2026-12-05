@@ -2,9 +2,8 @@
 name = "servicenow-cli"
 version = "0.6.6"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.100"
 description = "Fast, safe, human-friendly ServiceNow operations from the terminal"
-homepage = "https://github.com/rvben/servicenow-cli"
 repository = "https://github.com/rvben/servicenow-cli"
 documentation = "https://docs.rs/servicenow-cli"
 license = "MIT"
@@ -20,6 +19,17 @@ path = "src/main.rs"
 name = "servicenow-cli"
 path = "src/servicenow_cli_alias.rs"
 
+# The fake PowerShell bridge the integration tests point SERVICENOW_POWERSHELL at.
+[[bin]]
+name = "servicenow-test-bridge"
+path = "src/bin/servicenow-test-bridge.rs"
+required-features = ["test-bridge"]
+
+[features]
+# Compiles the test hooks (fake keyring, write faults, pause points) and the
+# fake bridge. Never enabled in a release build.
+test-bridge = ["dpapi-store/test-support"]
+
 [dependencies]
 base64 = "0.23"
 clap = { version = "4", features = ["derive", "env"] }
@@ -28,6 +38,7 @@ comfy-table = "8"
 csv = "1"
 dialoguer = { version = "0.12", features = ["fuzzy-select"] }
 dirs = "7"
+dpapi-store = "0.1"
 futures-util = "0.3"
 keyring = "4.2"
 mime_guess = "2"

@@ -1706,7 +1706,7 @@ fn find_in_path(candidate: impl AsRef<OsStr>) -> Option<PathBuf> {
     })
 }
 
-fn is_wsl() -> bool {
+pub fn is_wsl() -> bool {
     cfg!(target_os = "linux")
         && (std::env::var_os("WSL_INTEROP").is_some()
             || std::fs::read_to_string("/proc/sys/kernel/osrelease")
@@ -2627,6 +2627,7 @@ mod tests {
         directory
     }
 
+    #[cfg(unix)]
     fn is_profile_in_use(error: &ApiError) -> bool {
         matches!(error, ApiError::Auth(message) if message.contains("is in use by another browser window"))
     }
