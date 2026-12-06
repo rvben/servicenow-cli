@@ -608,6 +608,33 @@ async fn offline_status_and_doctor_refuse_an_enrolled_sign_in_for_an_instance_ov
     }
 }
 
+#[tokio::test]
+async fn a_malformed_config_is_reported_by_position_without_quoting_its_lines() {
+    let rig = Rig::new();
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    // An unquoted password: the parse error must not echo the line.
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"https://example.com\"\npassword = {SECRET}\n",
+            p = rig.profile
+        ),
+    )
+    .unwrap();
+    for args in [
+        vec!["auth", "status", "--offline"],
+        vec!["doctor", "--offline"],
+        vec!["config", "show"],
+    ] {
+        let out = rig.run(&args, "");
+        assert!(!out.status.success(), "{args:?}: {}", message(&out));
+        let text = format!("{}{}", stdout(&out), stderr(&out));
+        assert!(text.contains("config.toml"), "{args:?}: {text}");
+        assert!(text.contains("line 5"), "{args:?}: {text}");
+        assert!(!text.contains(SECRET), "{args:?}: {text}");
+    }
+}
+
 /// Without `WSL_DISTRO_NAME` the store cannot bind a sign-in: an explicit
 /// choice of it is refused with the reason and the alternatives, before any
 /// secret is read or the bridge launched.
@@ -638,6 +665,12 @@ async fn a_mistyped_config_value_is_not_echoed_in_the_parse_error() {
     for (line, secret) in [
         ("password = 48151623".to_string(), "48151623"),
         (format!("credential = \"{SECRET}\""), SECRET),
+        // An escaped quote inside the value must not end the redaction.
+        (
+            format!("credential = \"{SECRET}\\\"tail-canary\""),
+            "tail-canary",
+        ),
+        (format!("credential = \"{SECRET}\\\"tail-canary\""), SECRET),
     ] {
         let rig = Rig::new();
         std::fs::create_dir_all(rig.config_dir()).unwrap();

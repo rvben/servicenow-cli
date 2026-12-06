@@ -944,11 +944,70 @@ fn summary(name: &str, active: &str, profile: &ProfileConfig) -> ProfileSummary 
     }
 }
 
+/// Describes a TOML parse error by its message and position only. The
+/// error's `Display` quotes the offending source line, and its message
+/// quotes a mistyped value in backticks or double quotes; in these files
+/// either can be a secret, so quoted text is replaced with `...`.
+pub(crate) fn parse_error(content: &str, error: &toml::de::Error) -> String {
+    let message = redact_quoted(error.message().trim_end());
+    let message = message.as_str();
+    match error.span() {
+        Some(span) => {
+            let Some(before) = content.get(..span.start) else {
+                return message.to_string();
+            };
+            let line = before.matches('\n').count() + 1;
+            let column = before
+                .rsplit('\n')
+                .next()
+                .map_or(0, |tail| tail.chars().count())
+                + 1;
+            format!("{message} at line {line}, column {column}")
+        }
+        None => message.to_string(),
+    }
+}
+
+/// Replaces every backtick- or double-quote-delimited span with `...`.
+/// Inside a double-quoted span, which the deserializer writes with Debug
+/// escapes, a backslash escapes the next character, so `\"` does not close
+/// it. An unclosed quote redacts the rest of the text.
+fn redact_quoted(message: &str) -> String {
+    let mut out = String::with_capacity(message.len());
+    let mut open: Option<char> = None;
+    let mut escaped = false;
+    for ch in message.chars() {
+        match open {
+            Some('"') if escaped => escaped = false,
+            Some('"') if ch == '\\' => escaped = true,
+            Some(quote) if ch == quote => {
+                out.push_str("...");
+                out.push(quote);
+                open = None;
+            }
+            Some(_) => {}
+            None if ch == '`' || ch == '"' => {
+                out.push(ch);
+                open = Some(ch);
+            }
+            None => out.push(ch),
+        }
+    }
+    if open.is_some() {
+        out.push_str("...");
+    }
+    out
+}
+
 pub(crate) fn load_file() -> Result<RawConfig, ApiError> {
     let path = config_path();
     match std::fs::read_to_string(&path) {
         Ok(content) => toml::from_str(&content).map_err(|error| {
-            ApiError::InvalidInput(format!("failed to parse {}: {error}", path.display()))
+            ApiError::InvalidInput(format!(
+                "failed to parse {}: {}",
+                path.display(),
+                parse_error(&content, &error)
+            ))
         }),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(RawConfig::default()),
         Err(error) => Err(ApiError::Other(format!(

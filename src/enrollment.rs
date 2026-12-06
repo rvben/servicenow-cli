@@ -273,8 +273,9 @@ impl Records {
     pub fn parse(content: &str) -> Result<Self, ApiError> {
         let tables: BTreeMap<String, toml::Value> = toml::from_str(content).map_err(|error| {
             ApiError::InvalidInput(format!(
-                "failed to parse {}: {error}; fix the file or move it aside (moving it aside exposes any plaintext still kept in config.toml)",
-                records_path().display()
+                "failed to parse {}: {}; fix the file or move it aside (moving it aside exposes any plaintext still kept in config.toml)",
+                records_path().display(),
+                crate::config::parse_error(content, &error)
             ))
         })?;
         Ok(Self { tables })
