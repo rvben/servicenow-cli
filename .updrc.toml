@@ -1,3 +1,7 @@
+# rust-toolchain.toml has no native updater; its annotated channel line is read
+# like the other "upd: github-releases rust-lang/rust" pins.
+include = ["rust-toolchain.toml"]
+
 # Dependency policy for `upd`. Auto-discovered from the repository root, so it
 # applies to the weekly dependency-health workflow and to any local run.
 
