@@ -485,6 +485,70 @@ async fn status_reports_a_staged_copy_only_when_it_may_hold_the_credential() {
     assert_eq!(reported, expected);
 }
 
+/// The scan for plaintext copies reads only regular files: a FIFO under a
+/// staged copy's name, or under a leftover temporary file's name, directly
+/// or behind a symlink, would block the read until a writer appeared. A
+/// staged name that is not a regular file counts as a copy, since it cannot
+/// be read to clear it; a leftover name is reported only when it parses.
+#[tokio::test]
+async fn status_does_not_open_a_fifo_where_a_copy_may_be() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let fifo = |path: &std::path::Path| {
+        let made = std::process::Command::new("mkfifo")
+            .arg(path)
+            .status()
+            .unwrap();
+        assert!(made.success(), "mkfifo {}", path.display());
+    };
+    let staged = rig.config_dir().join("config.toml.0123456789abcdef.tmp");
+    fifo(&staged);
+    fifo(&rig.config_dir().join(".tmpAbC123"));
+    let target = rig.config_dir().join("elsewhere");
+    fifo(&target);
+    std::os::unix::fs::symlink(&target, rig.config_dir().join(".tmpXyZ789")).unwrap();
+    let linked = rig.config_dir().join("config.toml.fedcba9876543210.tmp");
+    std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+    let mut child = rig
+        .command()
+        .args([
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while child.try_wait().unwrap().is_none() {
+        if std::time::Instant::now() > deadline {
+            child.kill().unwrap();
+            panic!("auth status blocked on a FIFO");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let status = child.wait_with_output().unwrap();
+    assert!(status.status.success(), "{}", message(&status));
+    let mut reported: Vec<String> = json(&status)["plaintextLocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|place| place.as_str().unwrap().to_owned())
+        .collect();
+    reported.sort();
+    let mut expected = vec![staged.display().to_string(), linked.display().to_string()];
+    expected.sort();
+    assert_eq!(reported, expected);
+}
+
 #[tokio::test]
 async fn offline_status_and_doctor_report_the_configured_powershell_only_for_dpapi() {
     let rig = Rig::new();

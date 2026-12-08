@@ -980,8 +980,9 @@ fn leftovers(profile: &str) -> Vec<PathBuf> {
         .filter(|entry| is_named_temp(&entry.file_name().to_string_lossy()))
         .map(|entry| entry.path())
         .filter(|path| {
-            std::fs::read_to_string(path)
+            read_regular(path)
                 .ok()
+                .flatten()
                 .and_then(|content| toml::from_str::<RawConfig>(&content).ok())
                 .is_some_and(|raw| {
                     raw.section(profile)
