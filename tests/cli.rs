@@ -4615,6 +4615,133 @@ async fn catalog_order_checkout_with_an_unreadable_add_answer_stops_without_subm
     assert!(message.contains("nothing was ordered"), "{message}");
 }
 
+/// PowerShell 7 sends even 127.0.0.1 requests to `HTTP_PROXY`, so the bridge
+/// must reach the browser's DevTools endpoint with the proxy switched off.
+#[cfg(windows)]
+#[test]
+fn windows_bridge_reaches_devtools_directly_when_a_proxy_is_configured() {
+    use std::{
+        io::{BufRead, BufReader, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+    };
+    // Read a request's head and answer it, returning the request line.
+    fn answer(stream: std::net::TcpStream, response: &str) -> String {
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap_or_default();
+        let mut header = String::new();
+        while reader.read_line(&mut header).is_ok_and(|read| read > 2) {
+            header.clear();
+        }
+        let _ = reader.get_mut().write_all(response.as_bytes());
+        request_line.trim_end().to_owned()
+    }
+
+    let config_home = TempDir::new().unwrap();
+    let dir = TempDir::new().unwrap();
+    let log = dir.path().join("devtools.log");
+    let source = dir.path().join("fixture.rs");
+    let browser = dir.path().join("fixture-chromium.exe");
+    std::fs::write(&source, r#"
+use std::io::{BufRead, BufReader, Write};
+fn main() {
+    let port: u16 = std::env::args().find_map(|a| a.strip_prefix("--remote-debugging-port=").map(|p| p.parse().unwrap())).unwrap();
+    let log = std::env::var("BROWSER_TEST_LOG").unwrap();
+    let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
+    std::thread::spawn(|| { std::thread::sleep(std::time::Duration::from_secs(60)); std::process::exit(0) });
+    for stream in listener.incoming() {
+        let mut reader = BufReader::new(stream.unwrap());
+        let mut request_line = String::new();
+        reader.read_line(&mut request_line).unwrap();
+        let mut header = String::new();
+        while reader.read_line(&mut header).map(|read| read > 2).unwrap_or(false) { header.clear(); }
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&log).unwrap();
+        file.write_all(request_line.as_bytes()).unwrap();
+        let body = format!("{{\"webSocketDebuggerUrl\":\"ws://127.0.0.1:{port}/devtools/browser/test\"}}");
+        let response = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        let _ = reader.get_mut().write_all(response.as_bytes());
+    }
+}
+"#).unwrap();
+    assert!(
+        Command::new("rustc")
+            .args(["--crate-name", "fixture_chromium"])
+            .arg(&source)
+            .arg("-o")
+            .arg(&browser)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let proxy = TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let proxied = Arc::new(Mutex::new(Vec::new()));
+    let recorded = Arc::clone(&proxied);
+    std::thread::spawn(move || {
+        for stream in proxy.incoming().flatten() {
+            let line = answer(
+                stream,
+                "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+            recorded.lock().unwrap().push(line);
+        }
+    });
+
+    // Only the directory holding pwsh.exe on PATH, so the CLI runs the bridge
+    // under PowerShell 7 rather than Windows PowerShell.
+    let pwsh = std::env::split_paths(&std::env::var_os("PATH").unwrap())
+        .map(|path| path.join("pwsh.exe"))
+        .find(|path| path.is_file())
+        .expect("pwsh.exe on PATH");
+    let output = command(&config_home)
+        .env("SERVICENOW_BROWSER", &browser)
+        .env_remove("SERVICENOW_BROWSER_PROFILE")
+        .env("PATH", pwsh.parent().unwrap())
+        .env("BROWSER_TEST_LOG", &log)
+        .env("POWERSHELL_TELEMETRY_OPTOUT", "1")
+        .env("HTTP_PROXY", &proxy_url)
+        .env("HTTPS_PROXY", &proxy_url)
+        .env("ALL_PROXY", &proxy_url)
+        .env_remove("NO_PROXY")
+        .env_remove("no_proxy")
+        .args([
+            "auth",
+            "login",
+            "--instance",
+            "https://example.invalid",
+            "--method",
+            "browser",
+            "--profile",
+            "probe",
+            "--credential-store",
+            "plaintext",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        !output.status.success(),
+        "the fixture cannot complete sign-in"
+    );
+
+    let direct = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(
+        direct.contains("GET /json/version "),
+        "the bridge never reached the DevTools endpoint directly: {stderr}"
+    );
+    assert!(
+        direct.contains("GET /devtools/browser/test "),
+        "the bridge never opened the DevTools socket directly: {stderr}"
+    );
+    let proxied = proxied.lock().unwrap();
+    assert!(
+        !proxied.iter().any(|line| line.contains("127.0.0.1")),
+        "loopback DevTools traffic went through the proxy: {proxied:?}"
+    );
+}
+
 /// A stand-in browser that records it was started and exits at once, so a
 /// browser sign-in fails right after the window would have opened.
 #[cfg(unix)]
