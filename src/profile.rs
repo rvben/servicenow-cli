@@ -10,7 +10,7 @@
 //! of entry locks, everything is released and the frame starts again.
 
 use std::cell::RefCell;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -1153,19 +1153,148 @@ pub struct Verified {
     pub instance: String,
     pub username: Option<String>,
     pub auth_type: AuthType,
+    /// The notice for a credential read from a `file` marker, which an
+    /// earlier version may have written without the user choosing plaintext.
+    pub plaintext_notice: Option<String>,
 }
 
 /// The refusal for a profile whose secret is a legacy inline `password` or
 /// `token` field, which is not a stored sign-in to verify.
 fn legacy_unverifiable(profile: &str) -> ApiError {
-    let next = if dpapi::is_dpapi_platform() {
-        format!("run `servicenow auth migrate --profile {profile}` to move it to the DPAPI store")
-    } else {
-        format!("run `servicenow auth login {profile}` to store it in the OS keychain")
-    };
+    let next = legacy_remedy(profile, dpapi::is_dpapi_platform());
     ApiError::InvalidInput(format!(
         "profile {profile} keeps a legacy plaintext credential in the config file (legacy-config), which is not a stored sign-in to verify; {next}"
     ))
+}
+
+/// The command that moves a legacy plaintext credential into the platform's
+/// secure store.
+fn legacy_remedy(profile: &str, dpapi_platform: bool) -> String {
+    if dpapi_platform {
+        format!("run `servicenow auth migrate --profile {profile}` to move it to the DPAPI store")
+    } else {
+        format!("run `servicenow auth login {profile}` to store it in the OS keychain")
+    }
+}
+
+/// The notice for a command that authenticated with a legacy plaintext
+/// credential read from `config`: an inline field, or the `file` marker
+/// (`marked_file`). Earlier versions wrote the `file` marker both for
+/// `--insecure-storage` and when no keychain was available, so outside the
+/// DPAPI platforms, which migrate it, the notice also names the command that
+/// records plaintext as a choice.
+pub fn legacy_plaintext_notice(
+    profile: &str,
+    config: &Path,
+    dpapi_platform: bool,
+    marked_file: bool,
+) -> String {
+    let keep = if marked_file && !dpapi_platform {
+        format!(
+            ", or `servicenow auth login {profile} --credential-store plaintext` to keep it in plaintext on purpose"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "profile {profile} reads a plaintext copy of its credential from {}; {}{keep}",
+        one_line(config),
+        legacy_remedy(profile, dpapi_platform)
+    )
+}
+
+/// The notice for a profile that authenticates as `auth_type` from the DPAPI
+/// store, from the plaintext that remains for it: `None` when none does.
+/// `forget-plaintext` clears what `clear_superseded` clears and keeps the
+/// legacy fields this sign-in does not use, so those are named apart.
+pub(crate) fn dpapi_plaintext_notice(
+    profile: &str,
+    section: &ProfileConfig,
+    file: &RawConfig,
+    auth_type: AuthType,
+) -> Option<String> {
+    let config = config_path();
+    let (in_file, unused) = section.clone().clear_superseded(auth_type);
+    let copies: Vec<_> = locations(profile, file)
+        .into_iter()
+        .filter(|path| in_file || *path != config)
+        .collect();
+    remaining_plaintext_notice(profile, &copies, &config, &unused)
+}
+
+/// The notice for a command that authenticated from the DPAPI store while
+/// plaintext remains: copies of the credential `forget-plaintext` removes
+/// (`copies`), and legacy fields in `config` the profile's sign-in does not
+/// use (`unused`), which it keeps, so the user decides whether they still
+/// need them. `None` when neither remains.
+pub fn remaining_plaintext_notice(
+    profile: &str,
+    copies: &[PathBuf],
+    config: &Path,
+    unused: &[&str],
+) -> Option<String> {
+    let fields = unused
+        .iter()
+        .map(|field| format!("`{field}`"))
+        .collect::<Vec<_>>()
+        .join(" and ");
+    let (noun, pronoun) = if unused.len() == 1 {
+        ("field", "it")
+    } else {
+        ("fields", "them")
+    };
+    let unused = format!(
+        "the legacy {fields} {noun}, which its sign-in does not use and `forget-plaintext` keeps"
+    );
+    match (copies.is_empty(), fields.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!(
+            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential remains in {}; {}",
+            join_paths(copies),
+            cleanup_steps(profile)
+        )),
+        (false, false) => Some(format!(
+            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential remains in {}; {}, and delete {unused}, from {} by hand if you no longer need {pronoun}",
+            join_paths(copies),
+            cleanup_steps(profile),
+            one_line(config)
+        )),
+        (true, false) => Some(format!(
+            "profile {profile} is in the DPAPI store, but {} still holds {unused}; delete {pronoun} by hand if you no longer need {pronoun}",
+            one_line(config)
+        )),
+    }
+}
+
+fn join_paths(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|path| one_line(path))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// `path` for a one-line message: a control character a path may hold, such
+/// as a newline, is shown escaped, so it cannot split the line.
+fn one_line(path: &Path) -> String {
+    path.display()
+        .to_string()
+        .chars()
+        .map(|c| {
+            if c.is_control() {
+                c.escape_default().to_string()
+            } else {
+                c.to_string()
+            }
+        })
+        .collect()
+}
+
+/// The commands that check a migrated entry and then remove the plaintext.
+fn cleanup_steps(profile: &str) -> String {
+    format!(
+        "run `servicenow auth verify --profile {profile}`, then run `servicenow auth forget-plaintext --profile {profile}`"
+    )
 }
 
 /// Reads the profile's own stored credential, ignoring environment secrets,
@@ -1190,7 +1319,9 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
     let auth_type = auth_type_of(&section)?;
     let username = section.username.clone();
     let client_id = section.client_id.clone();
-    let (credential, backend) = match pair.records.state(profile) {
+    let state = pair.records.state(profile);
+    let enrolled = matches!(state, RecordState::Valid(_));
+    let (credential, backend) = match state {
         RecordState::Valid(record) => {
             let (credential, _, _) = read_enrolled(
                 profile,
@@ -1231,6 +1362,20 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
             auth_type.as_str()
         )));
     }
+    // As for any command that authenticates: plaintext the user never chose,
+    // read from the `file` marker or left over beside the DPAPI store.
+    let plaintext_notice = if enrolled {
+        dpapi_plaintext_notice(profile, &section, &pair.file, auth_type)
+    } else if backend == "config-file" && section.credential_store.as_deref() == Some("file") {
+        Some(legacy_plaintext_notice(
+            profile,
+            &config_path(),
+            dpapi::is_dpapi_platform(),
+            true,
+        ))
+    } else {
+        None
+    };
     Ok(Verified {
         profile: profile.into(),
         backend,
@@ -1238,6 +1383,7 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
         instance,
         username,
         auth_type,
+        plaintext_notice,
     })
 }
 
@@ -1417,13 +1563,10 @@ pub enum Migrated {
 
 /// The advice printed after a successful migration.
 pub fn migration_advice(profile: &str, remaining: &[PathBuf]) -> String {
-    let places = remaining
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
     format!(
-        "this secret is now in the Windows DPAPI store. A plaintext copy remains in {places}; run `servicenow auth verify --profile {profile}`, then run `servicenow auth forget-plaintext --profile {profile}`. Older backups may still hold it, so rotate it."
+        "this secret is now in the Windows DPAPI store. A plaintext copy remains in {}; {}. Older backups may still hold it, so rotate it.",
+        join_paths(remaining),
+        cleanup_steps(profile)
     )
 }
 
@@ -1513,24 +1656,35 @@ fn source_fail(details: &RefCell<Details>, error: ApiError) -> Error {
 
 /// The migration the first credential load on a DPAPI platform runs. Returns
 /// whether the command should reload the profile.
-pub fn migrate_automatically(profile: &str) -> Result<bool, ApiError> {
-    match migrate(profile)? {
+pub fn migrate_automatically(profile: &str) -> Result<AutoMigrated, ApiError> {
+    Ok(match migrate(profile)? {
         Migrated::Done { remaining } => {
             eprintln!("{}", migration_advice(profile, &remaining));
-            Ok(true)
+            AutoMigrated::Advised
         }
         Migrated::NotConfirmed { remaining } => {
             eprintln!("{}", unconfirmed_migration_advice(profile, &remaining));
-            Ok(true)
+            AutoMigrated::Advised
         }
-        Migrated::NothingToMigrate { .. } => Ok(true),
+        Migrated::NothingToMigrate { .. } => AutoMigrated::Changed,
         Migrated::Incomplete(field) => {
             note(&format!(
                 "profile {profile} records no {field}; continuing with its saved credential"
             ));
-            Ok(false)
+            AutoMigrated::Unchanged
         }
-    }
+    })
+}
+
+/// What the automatic migration of a credential load did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum AutoMigrated {
+    /// The credential moved and the advice on its plaintext copies is printed.
+    Advised,
+    /// Nothing moved here, but the profile may have changed: reload it.
+    Changed,
+    /// The profile is as it was.
+    Unchanged,
 }
 
 /// The `auth login` command that signs `profile` in again with the values
@@ -1698,6 +1852,59 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[test]
+    fn the_legacy_plaintext_notice_names_the_file_and_the_platform_fix() {
+        let config = Path::new("/home/u/.config/servicenow/config.toml");
+        for marked_file in [false, true] {
+            assert_eq!(
+                legacy_plaintext_notice("w", config, true, marked_file),
+                "profile w reads a plaintext copy of its credential from /home/u/.config/servicenow/config.toml; \
+                 run `servicenow auth migrate --profile w` to move it to the DPAPI store"
+            );
+        }
+        assert_eq!(
+            legacy_plaintext_notice("w", config, false, false),
+            "profile w reads a plaintext copy of its credential from /home/u/.config/servicenow/config.toml; \
+             run `servicenow auth login w` to store it in the OS keychain"
+        );
+        assert_eq!(
+            legacy_plaintext_notice("w", config, false, true),
+            "profile w reads a plaintext copy of its credential from /home/u/.config/servicenow/config.toml; \
+             run `servicenow auth login w` to store it in the OS keychain, or \
+             `servicenow auth login w --credential-store plaintext` to keep it in plaintext on purpose"
+        );
+    }
+
+    #[test]
+    fn the_remaining_plaintext_notice_lists_every_copy_and_the_cleanup() {
+        let remaining = [
+            PathBuf::from("/c/config.toml"),
+            PathBuf::from("/c/.tmpAb12Cd"),
+        ];
+        let config = Path::new("/c/config.toml");
+        assert_eq!(
+            remaining_plaintext_notice("w", &remaining, config, &[]).unwrap(),
+            "profile w is in the DPAPI store, but a plaintext copy of its credential remains in \
+             /c/config.toml, /c/.tmpAb12Cd; run `servicenow auth verify --profile w`, then run \
+             `servicenow auth forget-plaintext --profile w`"
+        );
+        assert_eq!(
+            remaining_plaintext_notice("w", &remaining[1..], config, &["token"]).unwrap(),
+            "profile w is in the DPAPI store, but a plaintext copy of its credential remains in \
+             /c/.tmpAb12Cd; run `servicenow auth verify --profile w`, then run \
+             `servicenow auth forget-plaintext --profile w`, and delete the legacy `token` field, \
+             which its sign-in does not use and `forget-plaintext` keeps, from /c/config.toml by \
+             hand if you no longer need it"
+        );
+        assert_eq!(
+            remaining_plaintext_notice("w", &[], config, &["password", "token"]).unwrap(),
+            "profile w is in the DPAPI store, but /c/config.toml still holds the legacy `password` \
+             and `token` fields, which its sign-in does not use and `forget-plaintext` keeps; \
+             delete them by hand if you no longer need them"
+        );
+        assert_eq!(remaining_plaintext_notice("w", &[], config, &[]), None);
+    }
 
     #[test]
     fn sign_in_command_carries_every_setting_the_login_writes() {

@@ -237,3 +237,172 @@ async fn logout_removes_the_record_and_later_requests_send_nothing() {
     );
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+/// A legacy inline password migrates on the first command, which prints the
+/// migration advice; each later command prints one notice naming the cleanup
+/// until it is done.
+#[tokio::test]
+async fn copies_left_after_migration_print_a_notice_until_they_are_removed() {
+    const NOTICE: &str = "plaintext copy of its credential";
+    let session = Session::new();
+    let server = server().await;
+    let dir = session.home.path().join("servicenow");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+            p = session.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+    let list = || session.run(&["incidents", "list", "--profile", &session.profile], "");
+
+    let first = list();
+    assert!(first.status.success(), "{}", text(&first));
+    let first = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert!(first.contains("now in the Windows DPAPI store"), "{first}");
+    assert_eq!(first.matches(NOTICE).count(), 0, "{first}");
+
+    let second = list();
+    assert!(second.status.success(), "{}", text(&second));
+    let notice = String::from_utf8_lossy(&second.stderr).into_owned();
+    assert_eq!(notice.matches(NOTICE).count(), 1, "{notice}");
+    assert!(!String::from_utf8_lossy(&second.stdout).contains("plaintext"));
+    let commands: Vec<&str> = notice.split('`').skip(1).step_by(2).collect();
+    assert_eq!(
+        commands,
+        [
+            format!("servicenow auth verify --profile {}", session.profile),
+            format!(
+                "servicenow auth forget-plaintext --profile {}",
+                session.profile
+            ),
+        ],
+        "{notice}"
+    );
+    for command in commands {
+        let args: Vec<&str> = command.split(' ').skip(1).collect();
+        let step = session.run(&args, "");
+        assert!(step.status.success(), "{command}: {}", text(&step));
+        // `auth verify` reads the store, and the copies are still there.
+        let reports = String::from_utf8_lossy(&step.stderr)
+            .matches(NOTICE)
+            .count();
+        let expected = usize::from(args[1] == "verify");
+        assert_eq!(reports, expected, "{command}: {}", text(&step));
+    }
+    assert!(!session.config().contains(SECRET), "{}", session.config());
+
+    let after = list();
+    assert!(after.status.success(), "{}", text(&after));
+    let after = String::from_utf8_lossy(&after.stderr).into_owned();
+    assert!(!after.contains("plaintext"), "{after}");
+}
+
+fn seed(session: &Session, server: &MockServer, lines: &str) {
+    let dir = session.home.path().join("servicenow");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\n{lines}",
+            p = session.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+}
+
+/// A legacy profile without a username cannot move automatically: it keeps
+/// its plaintext, and the notice names `auth migrate`, whose error names the
+/// full sign-in.
+#[tokio::test]
+async fn an_incomplete_profile_keeps_its_plaintext_and_the_notice_names_migrate() {
+    const NOTICE: &str = "plaintext copy of its credential";
+    let session = Session::new();
+    let server = server().await;
+    seed(&session, &server, &format!("password = \"{SECRET}\"\n"));
+    let list = session.run(
+        &[
+            "--username",
+            "alice",
+            "incidents",
+            "list",
+            "--profile",
+            &session.profile,
+        ],
+        "",
+    );
+    assert!(list.status.success(), "{}", text(&list));
+    let notice = String::from_utf8_lossy(&list.stderr).into_owned();
+    assert_eq!(notice.matches(NOTICE).count(), 1, "{notice}");
+    let commands: Vec<&str> = notice.split('`').skip(1).step_by(2).collect();
+    assert_eq!(
+        commands,
+        [format!(
+            "servicenow auth migrate --profile {}",
+            session.profile
+        )],
+        "{notice}"
+    );
+    assert!(session.config().contains(SECRET), "{}", session.config());
+
+    let migrate = session.run(&["auth", "migrate", "--profile", &session.profile], "");
+    assert!(!migrate.status.success());
+    assert!(
+        text(&migrate).contains("records no username"),
+        "{}",
+        text(&migrate)
+    );
+    assert!(text(&migrate).contains("auth login"), "{}", text(&migrate));
+}
+
+/// A legacy field the sign-in does not use survives `forget-plaintext`, so
+/// the notice names it to delete by hand, and stops once it is gone.
+#[tokio::test]
+async fn an_unused_legacy_field_left_after_cleanup_is_named_to_delete_by_hand() {
+    const TOKEN: &str = "windows-unused-token";
+    let session = Session::new();
+    let server = server().await;
+    seed(
+        &session,
+        &server,
+        &format!("username = \"alice\"\npassword = \"{SECRET}\"\ntoken = \"{TOKEN}\"\n"),
+    );
+    let list = || session.run(&["incidents", "list", "--profile", &session.profile], "");
+    let first = list();
+    assert!(first.status.success(), "{}", text(&first));
+    for step in ["verify", "forget-plaintext"] {
+        let out = session.run(&["auth", step, "--profile", &session.profile], "");
+        assert!(out.status.success(), "{step}: {}", text(&out));
+    }
+    assert!(!session.config().contains(SECRET), "{}", session.config());
+    assert!(session.config().contains(TOKEN), "{}", session.config());
+
+    let left = list();
+    assert!(left.status.success(), "{}", text(&left));
+    let notice = String::from_utf8_lossy(&left.stderr).into_owned();
+    assert_eq!(notice.lines().count(), 1, "{notice}");
+    assert!(
+        notice.contains("still holds the legacy `token` field"),
+        "{notice}"
+    );
+    assert!(notice.contains("delete it by hand"), "{notice}");
+    assert!(!notice.contains("forget-plaintext --profile"), "{notice}");
+
+    let config = session
+        .config()
+        .replace(&format!("token = \"{TOKEN}\"\n"), "");
+    std::fs::write(
+        session.home.path().join("servicenow").join("config.toml"),
+        config,
+    )
+    .unwrap();
+    let after = list();
+    assert!(after.status.success(), "{}", text(&after));
+    let after = String::from_utf8_lossy(&after.stderr).into_owned();
+    assert!(!after.contains("plaintext"), "{after}");
+    assert!(!after.contains("legacy"), "{after}");
+}

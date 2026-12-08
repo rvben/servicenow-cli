@@ -9,6 +9,7 @@ use crate::api::ApiError;
 use crate::credentials::{self, StoredCredential};
 use crate::enrollment::{RecordState, Records, origin_of, records_path};
 use crate::files::{ConfigLock, SharedLock, persist, shared_lock};
+use crate::profile::AutoMigrated;
 
 /// An environment variable users can set, as `servicenow schema` lists it.
 pub struct EnvVar {
@@ -415,6 +416,8 @@ pub struct Config {
     credential_store: String,
     source: Source,
     loaded: Loaded,
+    plaintext_notice: Option<String>,
+    migration_advised: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -488,13 +491,18 @@ impl Config {
         };
         let uses_env_secret = env_secret.is_some();
 
-        if mode == LoadMode::Credentials
+        let dpapi_platform = crate::dpapi::is_dpapi_platform();
+        let migration = if mode == LoadMode::Credentials
             && env_secret.is_none()
             && matches!(pair.records.state(&profile_name), RecordState::Absent)
-            && crate::dpapi::is_dpapi_platform()
+            && dpapi_platform
             && crate::profile::has_legacy_credential(&file_profile, auth_type)
-            && crate::profile::migrate_automatically(&profile_name)?
         {
+            crate::profile::migrate_automatically(&profile_name)?
+        } else {
+            AutoMigrated::Unchanged
+        };
+        if migration != AutoMigrated::Unchanged {
             pair = load_pair()?;
             file_profile = profile_from(&pair.file, &profile_name)?.clone();
         }
@@ -596,6 +604,35 @@ impl Config {
                 Some(other) => return Err(unknown_marker(&profile_name, other)),
             }
         };
+        let plaintext_notice =
+            if mode == LoadMode::Credentials && migration != AutoMigrated::Advised {
+                match &source {
+                    // The `plaintext` marker is a choice only while the profile
+                    // reads from it: an enrolled one reads the DPAPI store.
+                    Source::Legacy | Source::Plaintext
+                        if file_profile.credential_store.as_deref() == Some("plaintext") =>
+                    {
+                        None
+                    }
+                    Source::Legacy | Source::Plaintext => {
+                        Some(crate::profile::legacy_plaintext_notice(
+                            &profile_name,
+                            &config_path(),
+                            dpapi_platform,
+                            file_profile.credential_store.as_deref() == Some("file"),
+                        ))
+                    }
+                    Source::Dpapi { .. } => crate::profile::dpapi_plaintext_notice(
+                        &profile_name,
+                        &file_profile,
+                        &pair.file,
+                        auth_type,
+                    ),
+                    Source::None | Source::Environment | Source::Keyring => None,
+                }
+            } else {
+                None
+            };
         let legacy_secret = matches!(source, Source::Legacy)
             .then(|| file_profile.legacy_secret(auth_type))
             .flatten();
@@ -663,6 +700,8 @@ impl Config {
             credential_store,
             source,
             loaded,
+            plaintext_notice,
+            migration_advised: migration == AutoMigrated::Advised,
         })
     }
 
@@ -694,6 +733,8 @@ impl Config {
             credential_store: "environment".into(),
             source: Source::Environment,
             loaded: Loaded::default(),
+            plaintext_notice: None,
+            migration_advised: false,
         }
     }
 
@@ -707,6 +748,21 @@ impl Config {
 
     pub fn credential_store(&self) -> &str {
         &self.credential_store
+    }
+
+    /// The one-line notice for a credential this load read while a plaintext
+    /// copy the user never chose remains: an inline legacy field, the legacy
+    /// `file` marker, or a copy left after migration to the DPAPI store. Set
+    /// only by a [`LoadMode::Credentials`] load; a profile saved with
+    /// `--credential-store plaintext` keeps its plaintext by choice.
+    pub fn plaintext_notice(&self) -> Option<&str> {
+        self.plaintext_notice.as_deref()
+    }
+
+    /// Whether this load moved a legacy profile into the DPAPI store and
+    /// printed the advice on the plaintext copies it left.
+    pub fn migration_advised(&self) -> bool {
+        self.migration_advised
     }
 
     /// Persist a server-rotated browser cookie without changing credentials
@@ -1246,6 +1302,8 @@ mod tests {
             credential_store: "environment".into(),
             source: Source::Environment,
             loaded: Loaded::default(),
+            plaintext_notice: None,
+            migration_advised: false,
         };
 
         assert!(

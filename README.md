@@ -103,6 +103,11 @@ servicenow tui
 For browser SSO, OAuth, bearer-token, CI, migration, and production-profile guidance, see
 [Authentication and profiles](docs/authentication.md).
 
+Upgrading from an earlier version? A credential it left in plaintext without
+your asking gets a one-line notice on stderr naming the command that moves it
+into the keychain or the DPAPI store; see
+[Upgrading](docs/authentication.md#upgrading).
+
 ## Interactive terminal browser
 
 Launch the Ratatui incident workspace, or start directly on any standard or
@@ -421,6 +426,9 @@ Machine-readable errors use a stable envelope:
 ```
 
 An error with `kind: not_ordered` also carries `"cart":{"sys_id":"..."}`.
+The envelope is the last line on stderr. Warnings, plain-text lines starting
+`warning: `, can come before it, so parse the last line rather than all of
+stderr.
 
 Command-line parsing errors (an unknown flag, a missing required argument, an
 unrecognized subcommand) use the same envelope with `kind: invalid_input` and

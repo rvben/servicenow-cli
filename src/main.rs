@@ -1098,18 +1098,46 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
         Command::Auth(AuthCommand::Verify { online }) => {
             let profile = command_profile(profile_override.as_deref())?;
             let mut verified = profile::verify(&profile)?;
+            let warn = |notice: Option<&str>| {
+                if !output.quiet
+                    && let Some(notice) = notice
+                {
+                    profile::warn(notice);
+                }
+            };
+            let refresh = online
+                && matches!(
+                    &verified.credential,
+                    StoredCredential::OAuth {
+                        expires_at,
+                        refresh_token: Some(_),
+                        ..
+                    } if servicenow_cli::auth::access_token_expiring(*expires_at)
+                );
+            // Each notice is printed before the online check, which can fail:
+            // the credential was read from where the notice names either way.
+            if !refresh {
+                warn(verified.plaintext_notice.as_deref());
+            }
             let mut identity = None;
-            if online
-                && let StoredCredential::OAuth {
-                    expires_at,
-                    refresh_token: Some(_),
-                    ..
-                } = &verified.credential
-                && servicenow_cli::auth::access_token_expiring(*expires_at)
-            {
+            if refresh {
                 // Refresh through the path every other command takes, then
-                // probe with the refreshed stored credential.
-                let mut config = Config::load(None, None, Some(profile.clone()))?;
+                // probe with the refreshed stored credential. Its load can
+                // move a legacy profile into the DPAPI store, and then its
+                // advice names the copies left. Otherwise the probe sends the
+                // credential verify read, which the notice read before
+                // describes: the load's own would describe an environment
+                // credential instead.
+                let mut config = match Config::load(None, None, Some(profile.clone())) {
+                    Ok(config) => config,
+                    Err(error) => {
+                        warn(verified.plaintext_notice.as_deref());
+                        return Err(error);
+                    }
+                };
+                if !config.migration_advised() {
+                    warn(verified.plaintext_notice.as_deref());
+                }
                 if servicenow_cli::auth::refresh_if_needed(&mut config).await? {
                     output.message("OAuth access token refreshed.");
                 }
@@ -1383,7 +1411,13 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 cli.profile.clone(),
             )?;
             let loaded = Config::load(cli.instance, cli.username, cli.profile);
-            return run_doctor(&metadata, loaded, &output).await;
+            let notice = loaded
+                .as_ref()
+                .ok()
+                .and_then(Config::plaintext_notice)
+                .filter(|_| !output.quiet)
+                .map(str::to_owned);
+            return run_doctor(&metadata, loaded, notice.as_deref(), &output).await;
         }
         Command::Doctor { offline: true } => {
             let config =
@@ -1424,62 +1458,89 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
     }
 
     let mut config = Config::load(cli.instance, cli.username, cli.profile)?;
-    if servicenow_cli::auth::refresh_if_needed(&mut config).await? {
-        output.message("OAuth access token refreshed.");
+    let notice = config
+        .plaintext_notice()
+        .filter(|_| !output.quiet)
+        .map(str::to_owned);
+    // `auth status` reports the plaintext in its own output.
+    let reports_storage = matches!(cli.command, Command::Auth(AuthCommand::Status { .. }));
+    if !reports_storage && let Some(notice) = &notice {
+        profile::warn(notice);
     }
-    let client = ServiceNowClient::new_with_user_token(
-        &config.instance,
-        config.username.as_deref(),
-        &config.secret,
-        config.auth_type,
-        config.browser_user_token.as_deref(),
-    )?;
+    let result = async {
+        if servicenow_cli::auth::refresh_if_needed(&mut config).await? {
+            output.message("OAuth access token refreshed.");
+        }
+        let client = ServiceNowClient::new_with_user_token(
+            &config.instance,
+            config.username.as_deref(),
+            &config.secret,
+            config.auth_type,
+            config.browser_user_token.as_deref(),
+        )?;
 
-    let command_result = match cli.command {
-        Command::Tui { .. } => unreachable!("TUI commands return before shared client setup"),
-        Command::Incidents(command) => run_incidents(command, &client, &config, &output).await,
-        Command::Attachments(command) => run_attachments(command, &client, &config, &output).await,
-        Command::Catalog(command) => run_catalog(command, &client, &config, &output).await,
-        Command::Tables(command) => run_tables(command, &client, &config, &output).await,
-        Command::Schema {
-            table: Some(table),
-            refresh,
-            ..
-        } => run_table_schema(&table, refresh, &client, &config, &output).await,
-        Command::Choices {
-            table,
-            field,
-            refresh,
-        } => run_choices(&table, &field, refresh, &client, &config, &output).await,
-        Command::Resolve { kind, value } => metadata::resolve_reference(&client, kind, &value)
-            .await
-            .map(|record| emit_record(&output, record)),
-        Command::Auth(AuthCommand::Status { offline: false }) => {
-            run_auth_status(&client, &config, &output).await
+        let command_result = match cli.command {
+            Command::Tui { .. } => unreachable!("TUI commands return before shared client setup"),
+            Command::Incidents(command) => run_incidents(command, &client, &config, &output).await,
+            Command::Attachments(command) => run_attachments(command, &client, &config, &output).await,
+            Command::Catalog(command) => run_catalog(command, &client, &config, &output).await,
+            Command::Tables(command) => run_tables(command, &client, &config, &output).await,
+            Command::Schema {
+                table: Some(table),
+                refresh,
+                ..
+            } => run_table_schema(&table, refresh, &client, &config, &output).await,
+            Command::Choices {
+                table,
+                field,
+                refresh,
+            } => run_choices(&table, &field, refresh, &client, &config, &output).await,
+            Command::Resolve { kind, value } => metadata::resolve_reference(&client, kind, &value)
+                .await
+                .map(|record| emit_record(&output, record)),
+            Command::Auth(AuthCommand::Status { offline: false }) => {
+                run_auth_status(&client, &config, &output).await
+            }
+            Command::Doctor { .. }
+            | Command::Init { .. }
+            | Command::Auth(_)
+            | Command::Profile(_)
+            | Command::Config(_)
+            | Command::Schema { .. }
+            | Command::Completions { .. } => {
+                unreachable!()
+            }
+        };
+        if command_result.is_ok()
+            && let Some(cookie) = client.refreshed_browser_cookie()
+            && let Err(error) = config.persist_browser_cookie(&cookie)
+        {
+            // The command itself succeeded. Reporting a completed write as a
+            // failure invites a retry, which for `catalog order` orders twice.
+            // Printed even with --quiet, since later commands may need a login.
+            eprintln!(
+                "warning: the command succeeded, but the refreshed browser session could not be saved ({error}); run `servicenow auth login --profile {}` if later commands fail",
+                config.profile
+            );
         }
-        Command::Doctor { .. }
-        | Command::Init { .. }
-        | Command::Auth(_)
-        | Command::Profile(_)
-        | Command::Config(_)
-        | Command::Schema { .. }
-        | Command::Completions { .. } => {
-            unreachable!()
-        }
-    };
-    if command_result.is_ok()
-        && let Some(cookie) = client.refreshed_browser_cookie()
-        && let Err(error) = config.persist_browser_cookie(&cookie)
-    {
-        // The command itself succeeded. Reporting a completed write as a
-        // failure invites a retry, which for `catalog order` orders twice.
-        // Printed even with --quiet, since later commands may need a login.
-        eprintln!(
-            "warning: the command succeeded, but the refreshed browser session could not be saved ({error}); run `servicenow auth login --profile {}` if later commands fail",
-            config.profile
-        );
+        command_result
     }
-    command_result
+    .await;
+    if reports_storage {
+        warn_if_unreported(&result, notice.as_deref());
+    }
+    result
+}
+
+/// Prints the plaintext `notice` for `auth status`, which reports the
+/// plaintext in its own output instead, when `result` failed before that
+/// output was printed.
+fn warn_if_unreported(result: &Result<(), ApiError>, notice: Option<&str>) {
+    if result.is_err()
+        && let Some(notice) = notice
+    {
+        profile::warn(notice);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1533,6 +1594,13 @@ async fn run_tui_command(
             }
             Err(error) => return Err(error),
         };
+        // On stderr before the TUI takes the screen, so it stays readable
+        // in the scrollback once the TUI exits.
+        if !output.quiet
+            && let Some(notice) = config.plaintext_notice()
+        {
+            profile::warn(notice);
+        }
 
         if let Err(error) = servicenow_cli::auth::refresh_if_needed(&mut config).await {
             if !tui_login_recoverable(&error) {
@@ -2605,9 +2673,57 @@ async fn run_auth_status(
     Ok(())
 }
 
+/// The online checks of `doctor` with the credential in `config`: the site
+/// URL and the signed-in user's name, once the user lookup and a read of the
+/// incident table succeed.
+async fn doctor_probe(config: &Config) -> Result<(String, String), ApiError> {
+    let client = ServiceNowClient::new_with_user_token(
+        &config.instance,
+        config.username.as_deref(),
+        &config.secret,
+        config.auth_type,
+        config.browser_user_token.as_deref(),
+    )?;
+    let users = client
+        .list_records(
+            "sys_user",
+            &ListOptions {
+                query: Some("sys_id=javascript:gs.getUserID()".into()),
+                fields: Some(vec![
+                    "sys_id".into(),
+                    "user_name".into(),
+                    "name".into(),
+                    "active".into(),
+                ]),
+                limit: 1,
+                ..ListOptions::default()
+            },
+        )
+        .await?;
+    let user = users.first().ok_or_else(|| {
+        ApiError::Other("authentication succeeded, but the current user was not returned".into())
+    })?;
+    let username = field_text(user, "user_name").unwrap_or_else(|| "unknown".into());
+    client
+        .list_records(
+            "incident",
+            &ListOptions {
+                fields: Some(vec!["sys_id".into(), "number".into()]),
+                limit: 1,
+                ..ListOptions::default()
+            },
+        )
+        .await?;
+    Ok((client.site_url().to_string(), username))
+}
+
+/// Runs `doctor`, whose report names the plaintext the plaintext `notice`
+/// describes; when an online check fails before that report is printed, it
+/// prints the notice before returning the error.
 async fn run_doctor(
     metadata: &Config,
     loaded: Result<Config, ApiError>,
+    notice: Option<&str>,
     output: &OutputConfig,
 ) -> Result<(), ApiError> {
     let mut config = None;
@@ -2619,52 +2735,22 @@ async fn run_doctor(
         },
         Err(error) => credential_failure = Some(error),
     }
-    let mut site_url = metadata.instance.clone();
-    let mut username = None;
-    let mut table_api = None;
-    if let Some(config) = &config {
-        let client = ServiceNowClient::new_with_user_token(
-            &config.instance,
-            config.username.as_deref(),
-            &config.secret,
-            config.auth_type,
-            config.browser_user_token.as_deref(),
-        )?;
-        let users = client
-            .list_records(
-                "sys_user",
-                &ListOptions {
-                    query: Some("sys_id=javascript:gs.getUserID()".into()),
-                    fields: Some(vec![
-                        "sys_id".into(),
-                        "user_name".into(),
-                        "name".into(),
-                        "active".into(),
-                    ]),
-                    limit: 1,
-                    ..ListOptions::default()
-                },
-            )
-            .await?;
-        let user = users.first().ok_or_else(|| {
-            ApiError::Other(
-                "authentication succeeded, but the current user was not returned".into(),
-            )
-        })?;
-        username = Some(field_text(user, "user_name").unwrap_or_else(|| "unknown".into()));
-        client
-            .list_records(
-                "incident",
-                &ListOptions {
-                    fields: Some(vec!["sys_id".into(), "number".into()]),
-                    limit: 1,
-                    ..ListOptions::default()
-                },
-            )
-            .await?;
-        table_api = Some("incident table is readable");
-        site_url = client.site_url().to_string();
-    }
+    // An online check that fails stops `doctor` before its report, so the
+    // plaintext that report would name gets the notice instead.
+    let probe = match &config {
+        Some(config) => Some(doctor_probe(config).await.inspect_err(|_| {
+            if let Some(notice) = notice {
+                profile::warn(notice);
+            }
+        })?),
+        None => None,
+    };
+    let (site_url, username, table_api) = match probe {
+        Some((site_url, username)) => {
+            (site_url, Some(username), Some("incident table is readable"))
+        }
+        None => (metadata.instance.clone(), None, None),
+    };
 
     let credentials = with_storage(
         match &credential_failure {

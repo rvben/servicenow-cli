@@ -353,9 +353,60 @@ servicenow profile use production
 Read-only mode blocks writes locally. Incident dry runs remain available so a
 change can be inspected without sending it.
 
-## Migrating from 0.1
+## Upgrading
 
-Version 0.2 can read the legacy `password` and `token` TOML fields, but it never
-writes them. Run `servicenow auth login --profile PROFILE` to move the credential
-to the OS keychain, verify with `servicenow auth status`, and then remove the
-plaintext secret from any backups or copied configuration.
+Earlier versions could leave a credential in plaintext in `config.toml`:
+version 0.1 wrote inline `password` and `token` fields, and versions 0.3.2 to
+0.6.6 wrote a plaintext copy marked `credential_store = "file"`. Up to 0.5.2
+that copy took `--insecure-storage` or a yes at a prompt; from 0.5.3 it was
+also the automatic fallback when no keychain was available, as on WSL. The CLI
+still reads both, but no sign-in creates them any more. Until a profile is
+moved, it stays usable: a browser session or OAuth token the instance renews
+is written back to the same `file` copy, and rewriting `config.toml` keeps the
+0.1 fields.
+
+A command that signs in with such a credential, `servicenow tui` and
+`servicenow auth verify` included, prints one line on stderr, starting
+`warning: profile work reads a plaintext copy of its credential from`, that
+names the file and the command that fixes it. The TUI prints it before it
+takes the screen. The notice never changes stdout, so JSON output stays
+parseable, and `--quiet` turns it off. `servicenow auth status` and
+`servicenow doctor` report the same plaintext in their own output
+(`credentialStore` and `plaintextLocations`) instead, or print the notice
+before their error when an online check fails before that output is
+printed. A credential from a
+`SERVICENOW_*` environment variable, and a profile saved with
+`--credential-store plaintext`, which keeps its plaintext by choice, get no
+notice.
+
+On macOS and Linux, run the `servicenow auth login` command the notice names.
+It stores the credential in the OS keychain and removes the plaintext fields
+from `config.toml`. Add `--secret-stdin` to pipe a password or token when not
+at a terminal; a browser profile signs in through the browser again. Without a
+keychain, as on a headless Linux host, the sign-in fails and names
+`--credential-store plaintext`. Earlier versions wrote the `file` marker for
+`--insecure-storage` too, so the notice for such a profile also names the
+`servicenow auth login` command with `--credential-store plaintext`: run it if
+you keep the plaintext on purpose, and the notice stops.
+
+On WSL2 and Windows, the first command that signs in moves the credential into
+the DPAPI store and prints where plaintext copies remain. Until they are gone,
+each later command prints a notice that names the two steps:
+
+```sh
+servicenow auth verify --profile work
+servicenow auth forget-plaintext --profile work
+```
+
+A profile that cannot be moved automatically, because it records no instance,
+username (basic) or client ID (OAuth), keeps the plaintext; its notice names
+`servicenow auth migrate --profile PROFILE`, whose error prints the full
+`auth login` command to run. A legacy `password` or `token` field that the
+profile's sign-in does not use stays after `forget-plaintext`; the notice
+names it, and you delete it from `config.toml` by hand if you no longer need
+it.
+[Credential stores](#credential-stores) covers migration in detail.
+
+Removing the plaintext from `config.toml` does not remove it from backups or
+copies of the file made earlier, so rotate a password or token that was ever
+stored in plaintext.
