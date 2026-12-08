@@ -965,6 +965,19 @@ fn is_named_temp(name: &str) -> bool {
         .is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
+/// Whether `path` reads as a configuration whose section for `profile` holds
+/// plaintext. Only a regular file is read.
+fn holds_plaintext_at(path: &Path, profile: &str) -> bool {
+    read_regular(path)
+        .ok()
+        .flatten()
+        .and_then(|content| toml::from_str::<RawConfig>(&content).ok())
+        .is_some_and(|raw| {
+            raw.section(profile)
+                .is_some_and(ProfileConfig::holds_plaintext)
+        })
+}
+
 /// Temporary files left in the config directory by an interrupted earlier
 /// writer that parse as a configuration holding the profile's plaintext.
 fn leftovers(profile: &str) -> Vec<PathBuf> {
@@ -979,16 +992,7 @@ fn leftovers(profile: &str) -> Vec<PathBuf> {
         .flatten()
         .filter(|entry| is_named_temp(&entry.file_name().to_string_lossy()))
         .map(|entry| entry.path())
-        .filter(|path| {
-            read_regular(path)
-                .ok()
-                .flatten()
-                .and_then(|content| toml::from_str::<RawConfig>(&content).ok())
-                .is_some_and(|raw| {
-                    raw.section(profile)
-                        .is_some_and(ProfileConfig::holds_plaintext)
-                })
-        })
+        .filter(|path| holds_plaintext_at(path, profile))
         .collect()
 }
 
@@ -1336,7 +1340,7 @@ pub(crate) fn dpapi_plaintext_notice(
         .into_iter()
         .filter(|path| in_file || *path != config)
         .collect();
-    remaining_plaintext_notice(profile, &copies, &config, &unused)
+    remaining_plaintext_notice(profile, &Copies::of(profile, &copies), &config, &unused)
 }
 
 /// The notice for a command that authenticated from the DPAPI store while
@@ -1346,7 +1350,7 @@ pub(crate) fn dpapi_plaintext_notice(
 /// need them. `None` when neither remains.
 pub fn remaining_plaintext_notice(
     profile: &str,
-    copies: &[PathBuf],
+    copies: &Copies,
     config: &Path,
     unused: &[&str],
 ) -> Option<String> {
@@ -1366,13 +1370,11 @@ pub fn remaining_plaintext_notice(
     match (copies.is_empty(), fields.is_empty()) {
         (true, true) => None,
         (false, true) => Some(format!(
-            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential remains in {}; {}",
-            join_paths(copies),
+            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}",
             cleanup_steps(profile)
         )),
         (false, false) => Some(format!(
-            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential remains in {}; {}, and delete {unused}, from {} by hand if you no longer need {pronoun}",
-            join_paths(copies),
+            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}, and delete {unused}, from {} by hand if you no longer need {pronoun}",
             cleanup_steps(profile),
             one_line(config)
         )),
@@ -1380,6 +1382,52 @@ pub fn remaining_plaintext_notice(
             "profile {profile} is in the DPAPI store, but {} still holds {unused}; delete {pronoun} by hand if you no longer need {pronoun}",
             one_line(config)
         )),
+    }
+}
+
+/// Plaintext copies of a profile's credential, for a message: those known to
+/// hold it, and those that only may, such as a staged copy that cannot be
+/// read or parsed or is not a regular file.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Copies {
+    held: Vec<PathBuf>,
+    possible: Vec<PathBuf>,
+}
+
+impl Copies {
+    /// `paths`, as [`locations`] lists them for `profile`, sorted by what is
+    /// known of them: `locations` lists the config file only when its section
+    /// holds the plaintext, and another copy holds it when it reads as a
+    /// configuration whose section for the profile does.
+    pub fn of(profile: &str, paths: &[PathBuf]) -> Self {
+        let config = config_path();
+        let (held, possible) = paths
+            .iter()
+            .cloned()
+            .partition(|path| *path == config || holds_plaintext_at(path, profile));
+        Self { held, possible }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.held.is_empty() && self.possible.is_empty()
+    }
+}
+
+/// Where the copies are, after "a plaintext copy": `remains in A, B`,
+/// `may remain in C`, or `remains in A and may remain in C`.
+impl std::fmt::Display for Copies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match (self.held.is_empty(), self.possible.is_empty()) {
+            (true, true) => f.write_str("remains nowhere"),
+            (false, true) => write!(f, "remains in {}", join_paths(&self.held)),
+            (true, false) => write!(f, "may remain in {}", join_paths(&self.possible)),
+            (false, false) => write!(
+                f,
+                "remains in {} and may remain in {}",
+                join_paths(&self.held),
+                join_paths(&self.possible)
+            ),
+        }
     }
 }
 
@@ -1685,10 +1733,9 @@ pub enum Migrated {
 }
 
 /// The advice printed after a successful migration.
-pub fn migration_advice(profile: &str, remaining: &[PathBuf]) -> String {
+pub fn migration_advice(profile: &str, remaining: &Copies) -> String {
     format!(
-        "this secret is now in the Windows DPAPI store. A plaintext copy remains in {}; {}. Older backups may still hold it, so rotate it.",
-        join_paths(remaining),
+        "this secret is now in the Windows DPAPI store. A plaintext copy {remaining}; {}. Older backups may still hold it, so rotate it.",
         cleanup_steps(profile)
     )
 }
@@ -1696,7 +1743,7 @@ pub fn migration_advice(profile: &str, remaining: &[PathBuf]) -> String {
 /// The advice printed when the enrollment record is saved but not confirmed
 /// on disk. Running the migration again finds the record and does nothing, so
 /// the advice is to check the entry; the plaintext copies stay until then.
-pub fn unconfirmed_migration_advice(profile: &str, remaining: &[PathBuf]) -> String {
+pub fn unconfirmed_migration_advice(profile: &str, remaining: &Copies) -> String {
     format!(
         "the enrollment record is saved but not confirmed on disk; a power loss now could undo the migration. {}",
         migration_advice(profile, remaining)
@@ -1778,16 +1825,22 @@ fn source_fail(details: &RefCell<Details>, error: ApiError) -> Error {
     Error::new(ErrorKind::Io, detail)
 }
 
-/// The migration the first credential load on a DPAPI platform runs. Returns
-/// whether the command should reload the profile.
+/// The migration the first credential load on a DPAPI platform runs, and
+/// what it did.
 pub fn migrate_automatically(profile: &str) -> Result<AutoMigrated, ApiError> {
     Ok(match migrate(profile)? {
         Migrated::Done { remaining } => {
-            eprintln!("{}", migration_advice(profile, &remaining));
+            eprintln!(
+                "{}",
+                migration_advice(profile, &Copies::of(profile, &remaining))
+            );
             AutoMigrated::Advised
         }
         Migrated::NotConfirmed { remaining } => {
-            eprintln!("{}", unconfirmed_migration_advice(profile, &remaining));
+            eprintln!(
+                "{}",
+                unconfirmed_migration_advice(profile, &Copies::of(profile, &remaining))
+            );
             AutoMigrated::Advised
         }
         Migrated::NothingToMigrate { .. } => AutoMigrated::Changed,
@@ -2126,7 +2179,16 @@ mod tests {
             )
         );
         assert_eq!(
-            remaining_plaintext_notice("-w", &[config.to_path_buf()], config, &[]).unwrap(),
+            remaining_plaintext_notice(
+                "-w",
+                &Copies {
+                    held: vec![config.to_path_buf()],
+                    possible: Vec::new()
+                },
+                config,
+                &[]
+            )
+            .unwrap(),
             format!(
                 "profile -w is in the DPAPI store, but a plaintext copy of its credential remains \
                  in /c/config.toml; run `servicenow auth verify --profile={w}`, then run \
@@ -2340,19 +2402,25 @@ mod tests {
 
     #[test]
     fn the_remaining_plaintext_notice_lists_every_copy_and_the_cleanup() {
-        let remaining = [
-            PathBuf::from("/c/config.toml"),
-            PathBuf::from("/c/.tmpAb12Cd"),
-        ];
+        let held = |paths: &[&str]| Copies {
+            held: paths.iter().map(PathBuf::from).collect(),
+            possible: Vec::new(),
+        };
         let config = Path::new("/c/config.toml");
         assert_eq!(
-            remaining_plaintext_notice("w", &remaining, config, &[]).unwrap(),
+            remaining_plaintext_notice(
+                "w",
+                &held(&["/c/config.toml", "/c/.tmpAb12Cd"]),
+                config,
+                &[]
+            )
+            .unwrap(),
             "profile w is in the DPAPI store, but a plaintext copy of its credential remains in \
              /c/config.toml, /c/.tmpAb12Cd; run `servicenow auth verify --profile w`, then run \
              `servicenow auth forget-plaintext --profile w`"
         );
         assert_eq!(
-            remaining_plaintext_notice("w", &remaining[1..], config, &["token"]).unwrap(),
+            remaining_plaintext_notice("w", &held(&["/c/.tmpAb12Cd"]), config, &["token"]).unwrap(),
             "profile w is in the DPAPI store, but a plaintext copy of its credential remains in \
              /c/.tmpAb12Cd; run `servicenow auth verify --profile w`, then run \
              `servicenow auth forget-plaintext --profile w`, and delete the legacy `token` field, \
@@ -2360,12 +2428,44 @@ mod tests {
              hand if you no longer need it"
         );
         assert_eq!(
-            remaining_plaintext_notice("w", &[], config, &["password", "token"]).unwrap(),
+            remaining_plaintext_notice("w", &held(&[]), config, &["password", "token"]).unwrap(),
             "profile w is in the DPAPI store, but /c/config.toml still holds the legacy `password` \
              and `token` fields, which its sign-in does not use and `forget-plaintext` keeps; \
              delete them by hand if you no longer need them"
         );
-        assert_eq!(remaining_plaintext_notice("w", &[], config, &[]), None);
+        assert_eq!(
+            remaining_plaintext_notice("w", &held(&[]), config, &[]),
+            None
+        );
+    }
+
+    /// A copy whose content was not checked (a staged copy that cannot be
+    /// parsed, say) is named as one that may hold the credential.
+    #[test]
+    fn copies_name_a_copy_not_known_to_hold_the_credential_as_possible() {
+        let copies = |held: &[&str], possible: &[&str]| Copies {
+            held: held.iter().map(PathBuf::from).collect(),
+            possible: possible.iter().map(PathBuf::from).collect(),
+        };
+        assert_eq!(
+            copies(&["/c/config.toml"], &[]).to_string(),
+            "remains in /c/config.toml"
+        );
+        assert_eq!(
+            copies(&[], &["/c/a.tmp", "/c/b.tmp"]).to_string(),
+            "may remain in /c/a.tmp, /c/b.tmp"
+        );
+        assert_eq!(
+            copies(&["/c/config.toml"], &["/c/a.tmp"]).to_string(),
+            "remains in /c/config.toml and may remain in /c/a.tmp"
+        );
+        assert_eq!(
+            migration_advice("w", &copies(&[], &["/c/a.tmp"])),
+            "this secret is now in the Windows DPAPI store. A plaintext copy may remain in \
+             /c/a.tmp; run `servicenow auth verify --profile w`, then run \
+             `servicenow auth forget-plaintext --profile w`. Older backups may still hold it, so \
+             rotate it."
+        );
     }
 
     #[test]

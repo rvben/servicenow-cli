@@ -1207,13 +1207,22 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             // null when nothing was written.
             let (migrated, confirmed, enrolled, remaining) = match outcome {
                 profile::Migrated::Done { remaining } => {
-                    eprintln!("{}", profile::migration_advice(&profile, &remaining));
+                    eprintln!(
+                        "{}",
+                        profile::migration_advice(
+                            &profile,
+                            &profile::Copies::of(&profile, &remaining)
+                        )
+                    );
                     (true, Some(true), true, remaining)
                 }
                 profile::Migrated::NotConfirmed { remaining } => {
                     eprintln!(
                         "{}",
-                        profile::unconfirmed_migration_advice(&profile, &remaining)
+                        profile::unconfirmed_migration_advice(
+                            &profile,
+                            &profile::Copies::of(&profile, &remaining)
+                        )
                     );
                     (true, Some(false), true, remaining)
                 }
@@ -1244,21 +1253,17 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             } else if !migrated && remaining.is_empty() {
                 outln!("Profile {profile} has no plaintext credential to move.");
             } else if !migrated {
-                let places = remaining
-                    .iter()
-                    .map(|path| path.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let copies = profile::Copies::of(&profile, &remaining);
                 if enrolled {
                     outln!(
-                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places}; run `servicenow auth verify {option}`, then `servicenow auth forget-plaintext {option}`.",
+                        "Profile {profile} has no credential left to move, but a plaintext copy {copies}; run `servicenow auth verify {option}`, then `servicenow auth forget-plaintext {option}`.",
                         option = profile::profile_option(&profile)
                     );
                 } else {
                     // Without an enrollment record `forget-plaintext` refuses,
                     // so the copy goes once the profile is enrolled.
                     outln!(
-                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places} and the profile is not enrolled in the DPAPI store; run {}, then `servicenow auth forget-plaintext {}`.",
+                        "Profile {profile} has no credential left to move, but a plaintext copy {copies}, and the profile is not enrolled in the DPAPI store; run {}, then `servicenow auth forget-plaintext {}`.",
                         profile::dpapi_login_advice(&profile),
                         profile::profile_option(&profile)
                     );
@@ -2409,12 +2414,10 @@ fn report_remaining(profile: &str, remaining: &[std::path::PathBuf]) {
     if remaining.is_empty() {
         return;
     }
-    let places = remaining
-        .iter()
-        .map(|path| path.display().to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    eprintln!("warning: a plaintext copy of the credential for {profile} remains in {places}");
+    eprintln!(
+        "warning: a plaintext copy of the credential for {profile} {}",
+        profile::Copies::of(profile, remaining)
+    );
 }
 
 fn required_prompt(value: Option<String>, prompt: &str) -> Result<String, ApiError> {

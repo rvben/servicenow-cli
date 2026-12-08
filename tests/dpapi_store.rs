@@ -485,6 +485,37 @@ async fn status_reports_a_staged_copy_only_when_it_may_hold_the_credential() {
     assert_eq!(reported, expected);
 }
 
+/// The notice names a staged copy that holds the credential as one where it
+/// remains, and one that cannot be parsed as one where it may remain: a
+/// parse failure does not show the copy holds it.
+#[tokio::test]
+async fn the_notice_says_a_staged_copy_that_cannot_be_parsed_may_hold_the_credential() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let holding = rig.config_dir().join("config.toml.fedcba9876543210.tmp");
+    let unfinished = rig.config_dir().join("config.toml.abcdefabcdefabcd.tmp");
+    std::fs::write(
+        &holding,
+        format!("[profiles.{}]\npassword = \"{SECRET}\"\n", rig.profile),
+    )
+    .unwrap();
+    std::fs::write(&unfinished, "[unfinished").unwrap();
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let text = String::from_utf8_lossy(&verify.stderr);
+    assert!(
+        text.contains(&format!(
+            "a plaintext copy of its credential remains in {} and may remain in {};",
+            holding.display(),
+            unfinished.display()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(SECRET), "{text}");
+}
+
 /// The scan for plaintext copies reads only regular files: a FIFO under a
 /// staged copy's name, or under a leftover temporary file's name, directly
 /// or behind a symlink, would block the read until a writer appeared. A
@@ -3287,6 +3318,15 @@ async fn an_unconfirmed_migration_reports_the_remaining_copy_and_leads_to_forget
     );
     let advice = stderr(&out);
     assert!(advice.contains("not confirmed on disk"), "{advice}");
+    // The config file holds the credential for certain: it is listed only
+    // when its section does.
+    assert!(
+        advice.contains(&format!(
+            "A plaintext copy remains in {};",
+            rig.config_dir().join("config.toml").display()
+        )),
+        "{advice}"
+    );
     assert!(
         advice.contains(&format!("auth forget-plaintext --profile {}", rig.profile)),
         "{advice}"
