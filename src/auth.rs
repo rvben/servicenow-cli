@@ -133,6 +133,24 @@ fn contains_microsoft_login(body: &str) -> bool {
     .any(|host| body.contains(host))
 }
 
+/// `redirect_uri` parsed, with its port, when it is one the OAuth sign-in
+/// listens on: `http` on the loopback host with an explicit port.
+pub(crate) fn loopback_redirect(redirect_uri: &str) -> Result<(reqwest::Url, u16), ApiError> {
+    let redirect = reqwest::Url::parse(redirect_uri)
+        .map_err(|error| ApiError::InvalidInput(format!("invalid OAuth redirect URI: {error}")))?;
+    match redirect.port() {
+        Some(port)
+            if redirect.scheme() == "http"
+                && matches!(redirect.host_str(), Some("127.0.0.1" | "localhost")) =>
+        {
+            Ok((redirect, port))
+        }
+        _ => Err(ApiError::InvalidInput(
+            "OAuth redirect URI must use http://127.0.0.1:<port>/path or localhost".into(),
+        )),
+    }
+}
+
 pub async fn oauth_login(
     instance: &str,
     client_id: &str,
@@ -142,17 +160,7 @@ pub async fn oauth_login(
     open_browser: bool,
 ) -> Result<StoredCredential, ApiError> {
     let site_url = normalize_instance(instance)?;
-    let redirect = reqwest::Url::parse(redirect_uri)
-        .map_err(|error| ApiError::InvalidInput(format!("invalid OAuth redirect URI: {error}")))?;
-    if redirect.scheme() != "http"
-        || !matches!(redirect.host_str(), Some("127.0.0.1" | "localhost"))
-        || redirect.port().is_none()
-    {
-        return Err(ApiError::InvalidInput(
-            "OAuth redirect URI must use http://127.0.0.1:<port>/path or localhost".into(),
-        ));
-    }
-    let port = redirect.port().expect("validated redirect port");
+    let (redirect, port) = loopback_redirect(redirect_uri)?;
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
         .map_err(|error| {

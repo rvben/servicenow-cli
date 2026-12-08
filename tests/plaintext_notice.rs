@@ -272,6 +272,38 @@ async fn the_notice_names_the_instance_and_username_the_environment_supplies() {
     }
 }
 
+/// A saved redirect URI holding a password never reaches stderr: the notice
+/// names the sign-in with a placeholder for it.
+#[tokio::test]
+async fn the_notice_never_prints_a_password_in_the_saved_redirect_uri() {
+    if dpapi_platform() {
+        // There the first load migrates, and the notice follows later.
+        return;
+    }
+    const PASSWORD: &str = "fixture-redirect-password";
+    let rig = Rig::new();
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\nauth_type = \"oauth\"\nclient_id = \"c\"\nredirect_uri = \"http://u:{PASSWORD}@127.0.0.1:9000/cb\"\ntoken = \"{SECRET}\"\n",
+            p = rig.profile,
+        ),
+    )
+    .unwrap();
+    let uri = server.uri();
+    let out = list_users_with(&rig, &[], &[("SERVICENOW_INSTANCE", uri.as_str())]);
+    let text = stderr(&out);
+    assert!(!text.contains(PASSWORD), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+    let notice = notice_commands(&out);
+    assert!(
+        notice[0].contains(&"--redirect-uri=<uri>".to_owned()),
+        "{notice:?}"
+    );
+}
+
 /// Runs the commands the notice names with `env` set, answering a sign-in
 /// with the secret, then checks the plaintext and the notice are gone.
 fn follow_the_notice(rig: &Rig, env: &[(&str, &str)]) {

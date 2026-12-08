@@ -1253,14 +1253,15 @@ fn legacy_remedy(
 /// and detects one from the instance when none is saved, so it names the
 /// method unless the saved one already is it (earlier versions saved none
 /// and read the credential as basic, and `SERVICENOW_AUTH_TYPE` overrides
-/// the saved one). Otherwise it names every value the sign-in needs.
+/// the saved one). Otherwise, or where the sign-in would reject the saved
+/// redirect URI it resumes, it names every value the sign-in needs.
 fn legacy_login(
     profile: &str,
     saved: &ProfileConfig,
     used: &ProfileConfig,
     auth_type: AuthType,
 ) -> String {
-    if !resumes(saved, used, auth_type) {
+    if !resumes(saved, used, auth_type) || !resumes_redirect(saved, auth_type) {
         return sign_in_command_as(profile, &used.trimmed(), auth_type, None);
     }
     let login = login_command(profile);
@@ -1274,6 +1275,19 @@ fn legacy_login(
     } else {
         format!("{login} --method={}", auth_type.as_str())
     }
+}
+
+/// Whether an `auth login` as `auth_type` resuming the `saved` section
+/// may reuse the redirect URI it saves: one it reads as unset, or a loopback
+/// redirect it accepts and can print in its authorization URL, without
+/// userinfo, a query or a fragment that may hold a secret. A token already
+/// issued works without it, so a profile can hold one the sign-in rejects.
+fn resumes_redirect(saved: &ProfileConfig, auth_type: AuthType) -> bool {
+    !matches!(auth_type, AuthType::OAuth)
+        || saved
+            .trimmed()
+            .redirect_uri
+            .is_none_or(|uri| echoable_redirect(&uri))
 }
 
 /// Whether `auth login` resuming the `saved` section signs in with the
@@ -1932,7 +1946,10 @@ fn sign_in_command_as(
             if let Some(redirect_uri) = section.redirect_uri.as_deref() {
                 command.push_str(&format!(
                     " --redirect-uri={}",
-                    value(Some(redirect_uri), "<uri>")
+                    value(
+                        Some(redirect_uri).filter(|uri| echoable_redirect(uri)),
+                        "<uri>"
+                    )
                 ));
             }
         }
@@ -1945,6 +1962,18 @@ fn sign_in_command_as(
         command.push_str(&format!(" --credential-store={store}"));
     }
     command
+}
+
+/// Whether advice can echo the saved redirect URI `uri`: one the sign-in
+/// accepts, holding no username, password, query or fragment. Any other may
+/// hold a secret.
+fn echoable_redirect(uri: &str) -> bool {
+    crate::auth::loopback_redirect(uri).is_ok_and(|(url, _)| {
+        url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+    })
 }
 
 /// The `--profile` option for a command in advice. A name starting with `-`
@@ -2197,6 +2226,41 @@ mod tests {
         );
     }
 
+    /// A saved redirect URI the sign-in rejects (not a loopback one), or one
+    /// whose userinfo, query or fragment may hold a secret the sign-in would
+    /// print in its authorization URL, is never resumed: the advice names the
+    /// full sign-in, with a placeholder for the redirect URI, and resumes a
+    /// profile whose saved one is a plain loopback redirect.
+    #[test]
+    fn the_legacy_sign_in_never_resumes_a_redirect_uri_the_sign_in_rejects() {
+        let section = |redirect_uri: &str| ProfileConfig {
+            instance: Some("https://dev.service-now.com".into()),
+            auth_type: Some("oauth".into()),
+            client_id: Some("c".into()),
+            redirect_uri: Some(redirect_uri.into()),
+            ..ProfileConfig::default()
+        };
+        for uri in [
+            "https://example.com/cb",
+            "http://u:p4ss@127.0.0.1:9000/cb",
+            "http://127.0.0.1:9000/cb?access_token=t0ken",
+            "http://127.0.0.1:9000/cb#t0ken",
+        ] {
+            let rejected = section(uri);
+            assert_eq!(
+                legacy_login("w", &rejected, &rejected, AuthType::OAuth),
+                "servicenow auth login --profile w --instance=https://dev.service-now.com \
+                 --method=oauth --client-id=c --redirect-uri=<uri>",
+                "{uri}"
+            );
+        }
+        let accepted = section("http://127.0.0.1:9000/cb");
+        assert_eq!(
+            legacy_login("w", &accepted, &accepted, AuthType::OAuth),
+            "servicenow auth login --profile w"
+        );
+    }
+
     /// A blank redirect URI, which the commands read as unset, is left out of
     /// the sign-in the notice names. A blank scope is named as blank, so the
     /// sign-in again requests no scope rather than the default one.
@@ -2220,6 +2284,43 @@ mod tests {
             "profile w reads a plaintext copy of its credential from /c; run \
              `servicenow auth login --profile w --instance=https://other.service-now.com \
              --method=oauth --client-id=c --scope=''` to store it in the OS keychain"
+        );
+    }
+
+    /// A redirect URI carrying a username, password, query or fragment, or
+    /// one the sign-in rejects, shows as a placeholder: the notice goes to stderr on every
+    /// command, so it never echoes what may be a secret.
+    #[test]
+    fn the_sign_in_puts_a_placeholder_for_a_redirect_uri_that_may_hold_a_secret() {
+        let command = |redirect_uri: &str| {
+            let section = ProfileConfig {
+                instance: Some("https://dev.service-now.com".into()),
+                auth_type: Some("oauth".into()),
+                client_id: Some("c".into()),
+                redirect_uri: Some(redirect_uri.into()),
+                ..ProfileConfig::default()
+            };
+            sign_in_command_as("w", &section, AuthType::OAuth, None)
+        };
+        for uri in [
+            "http://u:pw@127.0.0.1:9000/cb",
+            "http://u@127.0.0.1:9000/cb",
+            "http://:pw@127.0.0.1:9000/cb",
+            "u:pw@127.0.0.1:9000",
+            "https://u:pw@example.com/cb",
+            "http://127.0.0.1:9000/cb?access_token=t0ken",
+            "http://127.0.0.1:9000/cb?",
+            "http://127.0.0.1:9000/cb#t0ken",
+        ] {
+            assert!(
+                command(uri).ends_with(" --redirect-uri=<uri>"),
+                "{uri}: {}",
+                command(uri)
+            );
+        }
+        assert!(
+            command("http://127.0.0.1:9000/cb")
+                .ends_with(" --redirect-uri=http://127.0.0.1:9000/cb")
         );
     }
 
