@@ -2,6 +2,16 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [0.6.7](https://github.com/rvben/servicenow-cli/compare/v0.6.6...v0.6.7) - 2026-12-08
+
+### Added
+
+- store credentials in the DPAPI store on WSL and Windows ([bcb7c3b](https://github.com/rvben/servicenow-cli/commit/bcb7c3ba17b4233c77ca71885d0b276f0e0119a7))
+
+### Fixed
+
+- report config parse errors without quoting the file's lines ([edc5788](https://github.com/rvben/servicenow-cli/commit/edc57883b0122677e76386c44cce759c4b1cd446))
+
 ## [0.6.6](https://github.com/rvben/servicenow-cli/compare/v0.6.5...v0.6.6) - 2026-12-02
 
 ### Fixed
