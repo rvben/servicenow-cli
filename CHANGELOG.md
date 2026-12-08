@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [0.6.8](https://github.com/rvben/servicenow-cli/compare/v0.6.7...v0.6.8) - 2026-12-08
+
+### Fixed
+
+- **auth**: keep Windows browser sign-in traffic off HTTP proxies ([d51f41e](https://github.com/rvben/servicenow-cli/commit/d51f41e2ecfd4ffe5ba81f0e0d55d8e1f7a0eef2))
+
 ## [0.6.7](https://github.com/rvben/servicenow-cli/compare/v0.6.6...v0.6.7) - 2026-12-08
 
 ### Added
