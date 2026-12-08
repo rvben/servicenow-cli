@@ -183,7 +183,8 @@ pub fn store_error(error: &Error) -> ApiError {
 /// The one constructor for "there is no credential for this profile".
 pub fn not_signed_in(profile: &str) -> ApiError {
     ApiError::InvalidInput(format!(
-        "Not signed in for profile '{profile}'; run `servicenow auth login {profile}`"
+        "Not signed in for profile '{profile}'; run `{}`",
+        crate::profile::login_command(profile)
     ))
 }
 
@@ -307,7 +308,7 @@ mod tests {
         let message = not_signed_in("work").to_string();
         assert_eq!(
             message,
-            "Not signed in for profile 'work'; run `servicenow auth login work`"
+            "Not signed in for profile 'work'; run `servicenow auth login --profile work`"
         );
     }
 

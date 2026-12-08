@@ -316,10 +316,11 @@ fn seed(session: &Session, server: &MockServer, lines: &str) {
 }
 
 /// A legacy profile without a username cannot move automatically: it keeps
-/// its plaintext, and the notice names `auth migrate`, whose error names the
-/// full sign-in.
+/// its plaintext. `auth migrate` reads only the saved values, so the notice
+/// for a command given the username names the full sign-in with it, and
+/// following it moves the credential into the store.
 #[tokio::test]
-async fn an_incomplete_profile_keeps_its_plaintext_and_the_notice_names_migrate() {
+async fn an_incomplete_profile_keeps_its_plaintext_and_the_notice_names_the_full_sign_in() {
     const NOTICE: &str = "plaintext copy of its credential";
     let session = Session::new();
     let server = server().await;
@@ -342,13 +343,15 @@ async fn an_incomplete_profile_keeps_its_plaintext_and_the_notice_names_migrate(
     assert_eq!(
         commands,
         [format!(
-            "servicenow auth migrate --profile {}",
-            session.profile
+            "servicenow auth login --profile {} --instance={} --method=basic --username=alice",
+            session.profile,
+            server.uri()
         )],
         "{notice}"
     );
     assert!(session.config().contains(SECRET), "{}", session.config());
 
+    // `auth migrate` itself reports the missing username and names a sign-in.
     let migrate = session.run(&["auth", "migrate", "--profile", &session.profile], "");
     assert!(!migrate.status.success());
     assert!(
@@ -357,6 +360,12 @@ async fn an_incomplete_profile_keeps_its_plaintext_and_the_notice_names_migrate(
         text(&migrate)
     );
     assert!(text(&migrate).contains("auth login"), "{}", text(&migrate));
+
+    let mut login: Vec<&str> = commands[0].split(' ').skip(1).collect();
+    login.push("--secret-stdin");
+    let signed_in = session.run(&login, &format!("{SECRET}\n"));
+    assert!(signed_in.status.success(), "{}", text(&signed_in));
+    assert!(!session.config().contains(SECRET), "{}", session.config());
 }
 
 /// A legacy field the sign-in does not use survives `forget-plaintext`, so

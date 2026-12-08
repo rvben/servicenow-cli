@@ -1251,14 +1251,16 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                     .join(", ");
                 if enrolled {
                     outln!(
-                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places}; run `servicenow auth verify --profile {profile}`, then `servicenow auth forget-plaintext --profile {profile}`."
+                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places}; run `servicenow auth verify {option}`, then `servicenow auth forget-plaintext {option}`.",
+                        option = profile::profile_option(&profile)
                     );
                 } else {
                     // Without an enrollment record `forget-plaintext` refuses,
                     // so the copy goes once the profile is enrolled.
                     outln!(
-                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places} and the profile is not enrolled in the DPAPI store; run {}, then `servicenow auth forget-plaintext --profile {profile}`.",
-                        profile::dpapi_login_advice(&profile)
+                        "Profile {profile} has no credential left to move, but a plaintext copy remains in {places} and the profile is not enrolled in the DPAPI store; run {}, then `servicenow auth forget-plaintext {}`.",
+                        profile::dpapi_login_advice(&profile),
+                        profile::profile_option(&profile)
                     );
                 }
             }
@@ -1519,8 +1521,8 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             // failure invites a retry, which for `catalog order` orders twice.
             // Printed even with --quiet, since later commands may need a login.
             eprintln!(
-                "warning: the command succeeded, but the refreshed browser session could not be saved ({error}); run `servicenow auth login --profile {}` if later commands fail",
-                config.profile
+                "warning: the command succeeded, but the refreshed browser session could not be saved ({error}); run `{}` if later commands fail",
+                profile::login_command(&config.profile)
             );
         }
         command_result
@@ -1945,7 +1947,7 @@ async fn run_auth_login(
                     let draft =
                         save_oauth_draft(&profile, &instance, &scope, &redirect_uri, read_only)?;
                     let kept = draft == profile::Draft::KeptSignIn;
-                    let resume_command = format!("servicenow auth login {profile}");
+                    let resume_command = profile::login_command(&profile);
                     if output.json {
                         output.value(&serde_json::json!({
                             "profile": profile,

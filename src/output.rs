@@ -279,7 +279,10 @@ pub fn print_error(error: &ApiError, machine_readable: bool, profile: Option<&st
 fn error_remediation(error: &ApiError, profile: Option<&str>) -> Option<String> {
     let message = error.to_string();
     let command = |name: &str| match profile {
-        Some(profile) => format!("`servicenow {name} --profile {profile}"),
+        Some(profile) => format!(
+            "`servicenow {name} {}",
+            crate::profile::profile_option(profile)
+        ),
         None => format!("`servicenow {name}"),
     };
     if message.contains("No browser session configured") {

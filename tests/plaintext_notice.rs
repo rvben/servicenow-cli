@@ -20,11 +20,17 @@ const NOTICE: &str = "plaintext copy of its credential";
 /// Writes a basic profile whose section holds `lines` after its instance and
 /// username.
 fn seed_basic(rig: &Rig, server: &MockServer, lines: &str) {
+    seed(rig, server, "auth_type = \"basic\"\n", lines);
+}
+
+/// Writes the profile with `auth_type`, which may be empty, as earlier
+/// versions left it out, and `lines` after its instance and username.
+fn seed(rig: &Rig, server: &MockServer, auth_type: &str, lines: &str) {
     std::fs::create_dir_all(rig.config_dir()).unwrap();
     std::fs::write(
         rig.config_path(),
         format!(
-            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\n{lines}",
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\n{auth_type}username = \"alice\"\n{lines}",
             p = rig.profile,
             uri = server.uri(),
             lines = lines.replace("PROFILE", &rig.profile),
@@ -53,24 +59,30 @@ fn unchosen_layouts() -> [(String, bool); 2] {
 
 /// An ordinary command that authenticates, with `extra` arguments.
 fn list_users(rig: &Rig, extra: &[&str]) -> Output {
+    list_users_with(rig, extra, &[])
+}
+
+/// `list_users` with `env` set.
+fn list_users_with(rig: &Rig, extra: &[&str], env: &[(&str, &str)]) -> Output {
+    // The `=` form, which also takes a name that starts with '-'.
+    let profile = format!("--profile={}", rig.profile);
     let mut args = vec![
         "tables",
         "list",
         "sys_user",
         "--query",
         "sys_id=javascript:gs.getUserID()",
-        "--profile",
-        &rig.profile,
+        &profile,
     ];
     args.extend_from_slice(extra);
-    rig.run(&args, "")
+    rig.run_with(&args, "", env)
 }
 
 /// On a DPAPI platform the first load migrates a legacy profile and prints
 /// the migration advice, not the notice; later loads find the copies left.
-fn migrate_first(rig: &Rig) {
+fn migrate_first(rig: &Rig, env: &[(&str, &str)]) {
     if dpapi_platform() {
-        let first = list_users(rig, &[]);
+        let first = list_users_with(rig, &[], env);
         assert!(first.status.success(), "{}", stderr(&first));
         let text = stderr(&first);
         assert!(text.contains("now in the Windows DPAPI store"), "{text}");
@@ -112,7 +124,7 @@ async fn a_command_on_plaintext_the_user_never_chose_prints_one_notice_naming_th
         let rig = Rig::new();
         let server = user_server().await;
         seed_basic(&rig, &server, &layout);
-        migrate_first(&rig);
+        migrate_first(&rig, &[]);
 
         let out = list_users(&rig, &[]);
         assert!(out.status.success(), "{}", stderr(&out));
@@ -133,11 +145,18 @@ async fn a_command_on_plaintext_the_user_never_chose_prints_one_notice_naming_th
             ]
         } else if marked_file {
             vec![
-                args(&["auth", "login", p]),
-                args(&["auth", "login", p, "--credential-store", "plaintext"]),
+                args(&["auth", "login", "--profile", p]),
+                args(&[
+                    "auth",
+                    "login",
+                    "--profile",
+                    p,
+                    "--credential-store",
+                    "plaintext",
+                ]),
             ]
         } else {
-            vec![args(&["auth", "login", p])]
+            vec![args(&["auth", "login", "--profile", p])]
         };
         assert_eq!(notice_commands(&out), expected, "{text}");
     }
@@ -149,32 +168,129 @@ async fn following_the_notice_removes_the_plaintext_and_the_notice() {
         let rig = Rig::new();
         let server = user_server().await;
         seed_basic(&rig, &server, &layout);
-        migrate_first(&rig);
-
-        let out = list_users(&rig, &[]);
-        let mut commands = notice_commands(&out);
-        if !dpapi_platform() {
-            // The first command moves the credential to the keychain; a
-            // second one keeps it in plaintext instead.
-            commands.truncate(1);
-        }
-        for command in commands {
-            let mut command: Vec<&str> = command.iter().map(String::as_str).collect();
-            let stdin = if command[1] == "login" {
-                command.push("--secret-stdin");
-                format!("{SECRET}\n")
-            } else {
-                String::new()
-            };
-            let step = rig.run(&command, &stdin);
-            assert!(step.status.success(), "{command:?}: {}", stderr(&step));
-        }
-        assert!(!rig.config().contains(SECRET), "{}", rig.config());
-
-        let after = list_users(&rig, &[]);
-        assert!(after.status.success(), "{}", stderr(&after));
-        assert!(!stderr(&after).contains("plaintext"), "{}", stderr(&after));
+        follow_the_notice(&rig, &[]);
     }
+}
+
+/// The notice's commands also work for a profile whose name starts with '-',
+/// which a command reads as an option unless it is attached with `=`, and
+/// for one without `auth_type`, which earlier versions read as basic.
+#[tokio::test]
+async fn the_notice_names_commands_that_work_for_any_profile() {
+    let cases = [(true, "auth_type = \"basic\"\n"), (false, ""), (true, "")];
+    for (option_like, auth_type) in cases {
+        for (layout, _) in unchosen_layouts() {
+            let mut rig = Rig::new();
+            if option_like {
+                rig.profile = format!("-{}", rig.profile);
+            }
+            let server = user_server().await;
+            seed(&rig, &server, auth_type, &layout);
+            follow_the_notice(&rig, &[]);
+        }
+    }
+}
+
+/// For a profile without `auth_type`, `SERVICENOW_AUTH_TYPE` selects the
+/// method the credential is read with, and the notice names that method.
+#[tokio::test]
+async fn the_notice_names_the_method_the_environment_selects() {
+    if dpapi_platform() {
+        // There the first load migrates by the saved values, not these; the
+        // unit tests cover the notice's DPAPI remedy for them.
+        return;
+    }
+    let rig = Rig::new();
+    let server = user_server().await;
+    seed(&rig, &server, "", &format!("token = \"{SECRET}\"\n"));
+    follow_the_notice(&rig, &[("SERVICENOW_AUTH_TYPE", "bearer")]);
+}
+
+/// `SERVICENOW_PROFILE` sets the `--profile` option, which `auth login`
+/// refuses beside a positional name, so the notice names the option.
+#[tokio::test]
+async fn the_notice_commands_work_with_the_profile_from_the_environment() {
+    for (layout, _) in unchosen_layouts() {
+        let rig = Rig::new();
+        let server = user_server().await;
+        seed_basic(&rig, &server, &layout);
+        follow_the_notice(&rig, &[("SERVICENOW_PROFILE", rig.profile.as_str())]);
+    }
+}
+
+/// An instance or username the section does not save, taken from the
+/// environment, is named in the sign-in the notice gives, since `auth login`
+/// resumes only what the section saves.
+#[tokio::test]
+async fn the_notice_names_the_instance_and_username_the_environment_supplies() {
+    if dpapi_platform() {
+        // There the first load migrates by the saved values, not these; the
+        // unit tests cover the notice's DPAPI remedy for them.
+        return;
+    }
+    for missing in ["instance", "username"] {
+        for (layout, _) in unchosen_layouts() {
+            let rig = Rig::new();
+            let server = user_server().await;
+            let uri = server.uri();
+            let (saved, env) = if missing == "instance" {
+                (
+                    "username = \"alice\"\n".to_owned(),
+                    ("SERVICENOW_INSTANCE", uri.as_str()),
+                )
+            } else {
+                (
+                    format!("instance = \"{uri}\"\n"),
+                    ("SERVICENOW_USERNAME", "alice"),
+                )
+            };
+            std::fs::create_dir_all(rig.config_dir()).unwrap();
+            std::fs::write(
+                rig.config_path(),
+                format!(
+                    "active_profile = \"{p}\"\n\n[profiles.{p}]\nauth_type = \"basic\"\n{saved}{lines}",
+                    p = rig.profile,
+                    lines = layout.replace("PROFILE", &rig.profile),
+                ),
+            )
+            .unwrap();
+            let notice = notice_commands(&list_users_with(&rig, &[], &[env]));
+            assert!(
+                notice[0].contains(&format!("--{missing}={}", env.1)),
+                "{missing}: {notice:?}"
+            );
+            follow_the_notice(&rig, &[env]);
+        }
+    }
+}
+
+/// Runs the commands the notice names with `env` set, answering a sign-in
+/// with the secret, then checks the plaintext and the notice are gone.
+fn follow_the_notice(rig: &Rig, env: &[(&str, &str)]) {
+    migrate_first(rig, env);
+    let out = list_users_with(rig, &[], env);
+    let mut commands = notice_commands(&out);
+    if !dpapi_platform() {
+        // The first command moves the credential to the keychain; a second
+        // one keeps it in plaintext instead.
+        commands.truncate(1);
+    }
+    for command in commands {
+        let mut command: Vec<&str> = command.iter().map(String::as_str).collect();
+        let stdin = if command.contains(&"login") {
+            command.push("--secret-stdin");
+            format!("{SECRET}\n")
+        } else {
+            String::new()
+        };
+        let step = rig.run_with(&command, &stdin, env);
+        assert!(step.status.success(), "{command:?}: {}", stderr(&step));
+    }
+    assert!(!rig.config().contains(SECRET), "{}", rig.config());
+
+    let after = list_users_with(rig, &[], env);
+    assert!(after.status.success(), "{}", stderr(&after));
+    assert!(!stderr(&after).contains("plaintext"), "{}", stderr(&after));
 }
 
 #[tokio::test]
@@ -198,7 +314,7 @@ async fn quiet_and_auth_status_print_no_plaintext_notice() {
     let rig = Rig::new();
     let server = user_server().await;
     seed_basic(&rig, &server, &format!("password = \"{SECRET}\"\n"));
-    migrate_first(&rig);
+    migrate_first(&rig, &[]);
     // The positive control: without --quiet the same load prints it.
     let loud = list_users(&rig, &[]);
     assert_eq!(
@@ -288,7 +404,7 @@ async fn an_environment_credential_prints_no_notice() {
 
     // The positive control: without the environment secret the same profile
     // prints the notice.
-    migrate_first(&rig);
+    migrate_first(&rig, &[]);
     let loud = list_users(&rig, &[]);
     assert_eq!(
         stderr(&loud).matches(NOTICE).count(),
@@ -422,7 +538,7 @@ async fn a_passing_doctor_prints_no_notice() {
         .mount(&server)
         .await;
     seed_basic(&rig, &server, &file_layout());
-    migrate_first(&rig);
+    migrate_first(&rig, &[]);
     let out = rig.run(&["doctor", "--profile", &rig.profile], "");
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(!stderr(&out).contains(NOTICE), "{}", stderr(&out));

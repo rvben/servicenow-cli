@@ -593,7 +593,7 @@ async fn offline_status_and_doctor_fail_for_a_profile_without_a_credential() {
         assert!(!out.status.success(), "{}", message(&out));
         assert!(
             message(&out).contains(&format!(
-                "Not signed in for profile '{0}'; run `servicenow auth login {0}`",
+                "Not signed in for profile '{0}'; run `servicenow auth login --profile {0}`",
                 keyring.profile
             )),
             "{}",
@@ -3547,7 +3547,7 @@ fn assert_not_enrolled_next_step(rig: &Rig, text: &str, by_choice: bool) {
         assert!(text.contains("only on Windows and WSL"), "{text}");
         assert!(
             text.contains(&format!(
-                "`servicenow auth login {p}` to store the credential in the OS keychain"
+                "`servicenow auth login --profile {p}` to store the credential in the OS keychain"
             )),
             "{text}"
         );
@@ -3555,7 +3555,9 @@ fn assert_not_enrolled_next_step(rig: &Rig, text: &str, by_choice: bool) {
         assert!(!text.contains("--credential-store dpapi"), "{text}");
     } else if by_choice {
         assert!(
-            text.contains(&format!("auth login {p} --credential-store dpapi")),
+            text.contains(&format!(
+                "auth login --profile {p} --credential-store dpapi"
+            )),
             "{text}"
         );
         assert!(text.contains("--secret-stdin"), "{text}");
@@ -3608,7 +3610,7 @@ async fn migrate_with_only_leftover_copies_of_an_unenrolled_profile_advises_enro
     assert!(text.contains("not enrolled in the DPAPI store"), "{text}");
     assert!(
         text.contains(&format!(
-            "auth login {} --credential-store dpapi",
+            "auth login --profile {} --credential-store dpapi",
             rig.profile
         )),
         "{text}"

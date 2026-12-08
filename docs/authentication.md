@@ -233,11 +233,11 @@ run's record write is on disk, or `null` when it wrote nothing. When it is
 config rewrite; when that is `false`, run `auth forget-plaintext` again to
 confirm it. A copy left behind by an interrupted earlier write of a profile
 that is not enrolled in the DPAPI store stays until you enroll the profile with
-`servicenow auth login work --credential-store dpapi` and then run
+`servicenow auth login --profile work --credential-store dpapi` and then run
 `auth forget-plaintext`. If you changed the
 password, bearer token or client secret in the config after migrating, the
 plaintext is the newer secret: `forget-plaintext` keeps it and asks you to
-store it with `servicenow auth login work --credential-store dpapi`. A `password`
+store it with `servicenow auth login --profile work --credential-store dpapi`. A `password`
 or `token` field that the profile's sign-in method does not use (a `token` on a
 basic profile, say) was never compared with the DPAPI entry, so
 `forget-plaintext` leaves it in the config, lists it among the remaining
@@ -245,7 +245,7 @@ plaintext locations and warns; delete it by hand if you no longer need it. On WS
 the first credential load of a legacy `file` profile migrates it automatically. A
 profile saved with `--credential-store plaintext` keeps its plaintext by
 choice, so `auth migrate` leaves it alone; move it with
-`servicenow auth login work --credential-store dpapi`. A profile that records
+`servicenow auth login --profile work --credential-store dpapi`. A profile that records
 no instance, username (basic) or client ID (OAuth) cannot be migrated: the
 error prints the full `auth login` command to run, filled in with the profile's
 saved values and a placeholder for the missing one.
@@ -399,12 +399,15 @@ servicenow auth forget-plaintext --profile work
 ```
 
 A profile that cannot be moved automatically, because it records no instance,
-username (basic) or client ID (OAuth), keeps the plaintext; its notice names
-`servicenow auth migrate --profile PROFILE`, whose error prints the full
-`auth login` command to run. A legacy `password` or `token` field that the
-profile's sign-in does not use stays after `forget-plaintext`; the notice
-names it, and you delete it from `config.toml` by hand if you no longer need
-it.
+username (basic) or client ID (OAuth), keeps the plaintext. A command signs
+in with it only when the environment or a flag supplies the missing instance
+or username, and its notice then names the full `servicenow auth login`
+command with those values. A value the command cannot spell out, such as a
+client ID the profile does not record, shows as a placeholder like `<id>`:
+replace it with your own value before you run the command.
+A legacy `password` or `token` field that the profile's sign-in does not use
+stays after `forget-plaintext`; the notice names it, and you delete it from
+`config.toml` by hand if you no longer need it.
 [Credential stores](#credential-stores) covers migration in detail.
 
 Removing the plaintext from `config.toml` does not remove it from backups or

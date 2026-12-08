@@ -306,8 +306,9 @@ pub fn check_enrolled(
     let store = open_store()?;
     if record.is_foreign(&Identity::of(&store)) {
         return Err(ApiError::InvalidInput(format!(
-            "the sign-in for {profile} belongs to {}; sign in here with `servicenow auth login {profile}`",
-            record.owner()
+            "the sign-in for {profile} belongs to {}; sign in here with `{}`",
+            record.owner(),
+            login_command(profile)
         )));
     }
     record.check_effective(profile, instance, auth_type, username, client_id)?;
@@ -1101,13 +1102,16 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
             };
             let next = if !dpapi::is_dpapi_platform() {
                 format!(
-                    "the DPAPI store is only on Windows and WSL, so run `servicenow auth login {profile}` to store the credential in the OS keychain"
+                    "the DPAPI store is only on Windows and WSL, so run `{}` to store the credential in the OS keychain",
+                    login_command(profile)
                 )
             } else if by_choice {
                 format!("run {}", dpapi_login_advice(profile))
             } else {
                 format!(
-                    "run `servicenow auth migrate --profile {profile}` or `servicenow auth login {profile}` first"
+                    "run `servicenow auth migrate {}` or `{}` first",
+                    profile_option(profile),
+                    login_command(profile)
                 )
             };
             return Err(ApiError::InvalidInput(format!(
@@ -1121,9 +1125,10 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
     };
     if kind_of(&stored) != record.kind {
         return Err(ApiError::InvalidInput(format!(
-            "the stored sign-in for {profile} is a {} sign-in but the record says {}; run `servicenow auth login {profile}`",
+            "the stored sign-in for {profile} is a {} sign-in but the record says {}; run `{}`",
             kind_of(&stored),
-            record.kind
+            record.kind,
+            login_command(profile)
         )));
     }
     let section = held
@@ -1141,7 +1146,8 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
     for plain in plaintext {
         if !superseded_by(&plain, &stored) {
             return Err(ApiError::InvalidInput(format!(
-                "the plaintext credential of {profile} differs from the one in the DPAPI store, so it is kept; to store it, run `servicenow auth login {profile} --credential-store dpapi`"
+                "the plaintext credential of {profile} differs from the one in the DPAPI store, so it is kept; to store it, run `{} --credential-store dpapi`",
+                login_command(profile)
             )));
         }
     }
@@ -1161,7 +1167,8 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
         // A second run finds nothing to remove and rewrites the same file,
         // which confirms it.
         warn(&format!(
-            "run `servicenow auth forget-plaintext --profile {profile}` again to confirm the removal"
+            "run `servicenow auth forget-plaintext {}` again to confirm the removal",
+            profile_option(profile)
         ));
     }
     let in_leftovers = remove_leftovers(profile);
@@ -1190,38 +1197,117 @@ pub struct Verified {
 
 /// The refusal for a profile whose secret is a legacy inline `password` or
 /// `token` field, which is not a stored sign-in to verify.
-fn legacy_unverifiable(profile: &str) -> ApiError {
-    let next = legacy_remedy(profile, dpapi::is_dpapi_platform());
+fn legacy_unverifiable(profile: &str, section: &ProfileConfig, auth_type: AuthType) -> ApiError {
+    let next = legacy_remedy(
+        profile,
+        section,
+        section,
+        auth_type,
+        dpapi::is_dpapi_platform(),
+    );
     ApiError::InvalidInput(format!(
         "profile {profile} keeps a legacy plaintext credential in the config file (legacy-config), which is not a stored sign-in to verify; {next}"
     ))
 }
 
-/// The command that moves a legacy plaintext credential into the platform's
-/// secure store.
-fn legacy_remedy(profile: &str, dpapi_platform: bool) -> String {
-    if dpapi_platform {
-        format!("run `servicenow auth migrate --profile {profile}` to move it to the DPAPI store")
+/// The command that moves a legacy plaintext credential, read as
+/// `auth_type`, into the platform's secure store. `auth migrate` reads the
+/// values the section saves, so where the command used others (from the
+/// environment or a flag, or in place of a saved method it cannot read) the
+/// remedy is a sign-in, which on a DPAPI platform stores the credential there.
+fn legacy_remedy(
+    profile: &str,
+    saved: &ProfileConfig,
+    used: &ProfileConfig,
+    auth_type: AuthType,
+    dpapi_platform: bool,
+) -> String {
+    let migrates = resumes(saved, used, auth_type)
+        && auth_type_of(saved).is_ok_and(|method| method.as_str() == auth_type.as_str());
+    if dpapi_platform && migrates {
+        format!(
+            "run `servicenow auth migrate {}` to move it to the DPAPI store",
+            profile_option(profile)
+        )
+    } else if dpapi_platform {
+        format!(
+            "run `{}` to store it in the DPAPI store",
+            legacy_login(profile, saved, used, auth_type)
+        )
     } else {
-        format!("run `servicenow auth login {profile}` to store it in the OS keychain")
+        format!(
+            "run `{}` to store it in the OS keychain",
+            legacy_login(profile, saved, used, auth_type)
+        )
     }
 }
 
-/// The notice for a command that authenticated with a legacy plaintext
-/// credential read from `config`: an inline field, or the `file` marker
-/// (`marked_file`). Earlier versions wrote the `file` marker both for
+/// The sign-in for a legacy profile that authenticates as `auth_type` with
+/// the values in `used`. Where resuming the `saved` section signs in with
+/// them, the command resumes it: `auth login` resumes the saved `auth_type`
+/// and detects one from the instance when none is saved, so it names the
+/// method unless the saved one already is it (earlier versions saved none
+/// and read the credential as basic, and `SERVICENOW_AUTH_TYPE` overrides
+/// the saved one). Otherwise it names every value the sign-in needs.
+fn legacy_login(
+    profile: &str,
+    saved: &ProfileConfig,
+    used: &ProfileConfig,
+    auth_type: AuthType,
+) -> String {
+    if !resumes(saved, used, auth_type) {
+        return sign_in_command_as(profile, &used.trimmed(), auth_type, None);
+    }
+    let login = login_command(profile);
+    // A blank or unknown saved method parses as none, which names one too.
+    let saved = saved
+        .auth_type
+        .as_deref()
+        .and_then(|saved| saved.parse::<AuthType>().ok());
+    if saved.is_some_and(|saved| saved.as_str() == auth_type.as_str()) {
+        login
+    } else {
+        format!("{login} --method={}", auth_type.as_str())
+    }
+}
+
+/// Whether `auth login` resuming the `saved` section signs in with the
+/// values `used`: the same instance, and the same username or client ID
+/// where `auth_type` binds one. A bound value the section does not save is
+/// never resumed, and `auth migrate` refuses such a section.
+fn resumes(saved: &ProfileConfig, used: &ProfileConfig, auth_type: AuthType) -> bool {
+    let (saved, used) = (saved.trimmed(), used.trimmed());
+    let instance =
+        |section: &ProfileConfig| section.instance.as_deref().map(normalize_instance)?.ok();
+    instance(&saved).is_some_and(|saved_instance| instance(&used) == Some(saved_instance))
+        && match auth_type {
+            AuthType::Basic => saved.username.is_some() && saved.username == used.username,
+            AuthType::OAuth => saved.client_id.is_some() && saved.client_id == used.client_id,
+            AuthType::Browser | AuthType::Bearer => true,
+        }
+}
+
+/// The notice for a command that authenticated as `auth_type` with a legacy
+/// plaintext credential that the `saved` section keeps in `config`: an
+/// inline field, or the `file` marker. `used` is the section with the
+/// instance and username the command used, from the environment or a flag
+/// where those override it. Earlier versions wrote the `file` marker both for
 /// `--insecure-storage` and when no keychain was available, so outside the
 /// DPAPI platforms, which migrate it, the notice also names the command that
 /// records plaintext as a choice.
 pub fn legacy_plaintext_notice(
     profile: &str,
+    saved: &ProfileConfig,
+    used: &ProfileConfig,
+    auth_type: AuthType,
     config: &Path,
     dpapi_platform: bool,
-    marked_file: bool,
 ) -> String {
+    let marked_file = saved.credential_store.as_deref() == Some("file");
     let keep = if marked_file && !dpapi_platform {
         format!(
-            ", or `servicenow auth login {profile} --credential-store plaintext` to keep it in plaintext on purpose"
+            ", or `{} --credential-store plaintext` to keep it in plaintext on purpose",
+            legacy_login(profile, saved, used, auth_type)
         )
     } else {
         String::new()
@@ -1229,7 +1315,7 @@ pub fn legacy_plaintext_notice(
     format!(
         "profile {profile} reads a plaintext copy of its credential from {}; {}{keep}",
         one_line(config),
-        legacy_remedy(profile, dpapi_platform)
+        legacy_remedy(profile, saved, used, auth_type, dpapi_platform)
     )
 }
 
@@ -1323,7 +1409,8 @@ fn one_line(path: &Path) -> String {
 /// The commands that check a migrated entry and then remove the plaintext.
 fn cleanup_steps(profile: &str) -> String {
     format!(
-        "run `servicenow auth verify --profile {profile}`, then run `servicenow auth forget-plaintext --profile {profile}`"
+        "run `servicenow auth verify {option}`, then run `servicenow auth forget-plaintext {option}`",
+        option = profile_option(profile)
     )
 }
 
@@ -1365,7 +1452,8 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
         }
         RecordState::Unreadable(reason) => {
             return Err(ApiError::InvalidInput(format!(
-                "the enrollment record for {profile} is unreadable ({reason}); run `servicenow auth login {profile}`"
+                "the enrollment record for {profile} is unreadable ({reason}); run `{}`",
+                login_command(profile)
             )));
         }
         RecordState::Absent => match section.credential_store.as_deref() {
@@ -1380,16 +1468,17 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
             Some("dpapi") => return Err(not_signed_in(profile)),
             Some(other) => return Err(unknown_marker(profile, other)),
             None if section.legacy_secret(auth_type).is_some() => {
-                return Err(legacy_unverifiable(profile));
+                return Err(legacy_unverifiable(profile, &section, auth_type));
             }
             None => return Err(not_signed_in(profile)),
         },
     };
     if kind_of(&credential) != auth_type.as_str() {
         return Err(ApiError::InvalidInput(format!(
-            "the stored sign-in for {profile} is a {} sign-in but the profile uses {}; run `servicenow auth login {profile}`",
+            "the stored sign-in for {profile} is a {} sign-in but the profile uses {}; run `{}`",
             kind_of(&credential),
-            auth_type.as_str()
+            auth_type.as_str(),
+            login_command(profile)
         )));
     }
     // As for any command that authenticates: plaintext the user never chose,
@@ -1399,9 +1488,11 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
     } else if backend == "config-file" && section.credential_store.as_deref() == Some("file") {
         Some(legacy_plaintext_notice(
             profile,
+            &section,
+            &section,
+            auth_type,
             &config_path(),
             dpapi::is_dpapi_platform(),
-            true,
         ))
     } else {
         None
@@ -1476,10 +1567,10 @@ impl ConfigSource<'_> {
         }
         if kind_of(&credential) != auth_type.as_str() {
             return Err(ApiError::InvalidInput(format!(
-                "the saved credential of profile {} is not a {} credential; run `servicenow auth login {}`",
+                "the saved credential of profile {} is not a {} credential; run `{}`",
                 self.profile,
                 auth_type.as_str(),
-                self.profile
+                login_command(self.profile)
             )));
         }
         let enrollment = enrollment_for(section, self.identity, self.guid)?;
@@ -1563,7 +1654,8 @@ fn entry_left(error: &Error) -> String {
 /// signing in again, for a terminal or a pipe.
 pub fn dpapi_login_advice(profile: &str) -> String {
     format!(
-        "`servicenow auth login {profile} --credential-store dpapi` to move it to the DPAPI store (add `--secret-stdin` to pipe the secret when not at a terminal)"
+        "`{} --credential-store dpapi` to move it to the DPAPI store (add `--secret-stdin` to pipe the secret when not at a terminal)",
+        login_command(profile)
     )
 }
 
@@ -1658,7 +1750,8 @@ pub fn migrate(profile: &str) -> Result<Migrated, ApiError> {
             Ok(Migrated::NotConfirmed { remaining })
         }
         Migration::Conflict => Err(ApiError::Other(format!(
-            "the DPAPI store already holds a different credential for {profile}; run `servicenow auth login {profile}`"
+            "the DPAPI store already holds a different credential for {profile}; run `{}`",
+            login_command(profile)
         ))),
         Migration::NothingToMigrate => Ok(match details.borrow().missing {
             Some(field) => Migrated::Incomplete(field),
@@ -1727,21 +1820,29 @@ fn sign_in_command(
     section: &ProfileConfig,
     store: Option<&str>,
 ) -> Result<String, ApiError> {
-    let auth_type = auth_type_of(section)?;
+    Ok(sign_in_command_as(
+        profile,
+        section,
+        auth_type_of(section)?,
+        store,
+    ))
+}
+
+/// [`sign_in_command`] for a sign-in as `auth_type`.
+fn sign_in_command_as(
+    profile: &str,
+    section: &ProfileConfig,
+    auth_type: AuthType,
+    store: Option<&str>,
+) -> String {
     let value = |saved: &Option<String>, placeholder: &str| {
         saved
             .as_deref()
             .map_or_else(|| placeholder.to_owned(), shell_word)
     };
     let mut command = format!(
-        "servicenow {} --instance={} --method={}",
-        // A name starting with `-` would read as an option in the
-        // positional slot, so it goes in the global option instead.
-        if profile.starts_with('-') {
-            format!("--profile={} auth login", shell_word(profile))
-        } else {
-            format!("auth login {}", shell_word(profile))
-        },
+        "{} --instance={} --method={}",
+        login_command(profile),
         // An instance `auth login` would reject (one carrying credentials,
         // say) is never echoed: the placeholder stands in for it.
         section
@@ -1780,7 +1881,24 @@ fn sign_in_command(
     if let Some(store @ ("plaintext" | "keyring" | "dpapi")) = store {
         command.push_str(&format!(" --credential-store={store}"));
     }
-    Ok(command)
+    command
+}
+
+/// The `--profile` option for a command in advice. A name starting with `-`
+/// is attached with `=`, since a separate word would read as an option.
+pub fn profile_option(profile: &str) -> String {
+    if profile.starts_with('-') {
+        format!("--profile={}", shell_word(profile))
+    } else {
+        format!("--profile {}", shell_word(profile))
+    }
+}
+
+/// `servicenow auth login` for the profile, for advice. It names the profile
+/// with the option, not the positional argument: `SERVICENOW_PROFILE` also
+/// sets the option, and `auth login` refuses both together.
+pub fn login_command(profile: &str) -> String {
+    format!("servicenow auth login {}", profile_option(profile))
 }
 
 /// `word` as one shell word: unchanged when it holds only characters no
@@ -1883,27 +2001,250 @@ mod tests {
 
     use super::*;
 
+    /// A section that `auth login` can resume: it saves an instance and the
+    /// username a basic sign-in binds.
+    fn resumable() -> ProfileConfig {
+        ProfileConfig {
+            instance: Some("https://dev.service-now.com".into()),
+            username: Some("alice".into()),
+            ..ProfileConfig::default()
+        }
+    }
+
     #[test]
     fn the_legacy_plaintext_notice_names_the_file_and_the_platform_fix() {
         let config = Path::new("/home/u/.config/servicenow/config.toml");
-        for marked_file in [false, true] {
+        let inline = ProfileConfig {
+            auth_type: Some("basic".into()),
+            ..resumable()
+        };
+        let marked = ProfileConfig {
+            credential_store: Some("file".into()),
+            ..inline.clone()
+        };
+        for section in [&inline, &marked] {
             assert_eq!(
-                legacy_plaintext_notice("w", config, true, marked_file),
+                legacy_plaintext_notice("w", section, section, AuthType::Basic, config, true),
                 "profile w reads a plaintext copy of its credential from /home/u/.config/servicenow/config.toml; \
                  run `servicenow auth migrate --profile w` to move it to the DPAPI store"
             );
         }
         assert_eq!(
-            legacy_plaintext_notice("w", config, false, false),
+            legacy_plaintext_notice("w", &inline, &inline, AuthType::Basic, config, false),
             "profile w reads a plaintext copy of its credential from /home/u/.config/servicenow/config.toml; \
-             run `servicenow auth login w` to store it in the OS keychain"
+             run `servicenow auth login --profile w` to store it in the OS keychain"
         );
         assert_eq!(
-            legacy_plaintext_notice("w", config, false, true),
+            legacy_plaintext_notice("w", &marked, &marked, AuthType::Basic, config, false),
             "profile w reads a plaintext copy of its credential from /home/u/.config/servicenow/config.toml; \
-             run `servicenow auth login w` to store it in the OS keychain, or \
-             `servicenow auth login w --credential-store plaintext` to keep it in plaintext on purpose"
+             run `servicenow auth login --profile w` to store it in the OS keychain, or \
+             `servicenow auth login --profile w --credential-store plaintext` to keep it in plaintext on purpose"
         );
+    }
+
+    #[test]
+    fn the_legacy_plaintext_notice_names_commands_that_work_for_any_profile() {
+        let config = Path::new("/c/config.toml");
+        // Earlier versions saved no `auth_type` and read the credential as basic.
+        let untyped = ProfileConfig {
+            credential_store: Some("file".into()),
+            ..resumable()
+        };
+        assert_eq!(
+            legacy_plaintext_notice("-w", &untyped, &untyped, AuthType::Basic, config, false),
+            "profile -w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth login --profile=-w --method=basic` to store it in the OS keychain, or \
+             `servicenow auth login --profile=-w --method=basic --credential-store plaintext` \
+             to keep it in plaintext on purpose"
+        );
+        assert_eq!(
+            legacy_plaintext_notice("-w", &untyped, &untyped, AuthType::Basic, config, true),
+            "profile -w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth migrate --profile=-w` to move it to the DPAPI store"
+        );
+        assert_eq!(
+            remaining_plaintext_notice("-w", &[config.to_path_buf()], config, &[]).unwrap(),
+            "profile -w is in the DPAPI store, but a plaintext copy of its credential remains in \
+             /c/config.toml; run `servicenow auth verify --profile=-w`, then run \
+             `servicenow auth forget-plaintext --profile=-w`"
+        );
+    }
+
+    /// `auth migrate` and a resumed `auth login` need the username or client
+    /// ID the method binds saved, so without one the notice names the full
+    /// sign-in, even where the command used none either.
+    #[test]
+    fn the_legacy_notice_names_the_full_sign_in_when_the_bound_value_is_not_saved() {
+        let config = Path::new("/c/config.toml");
+        let oauth = ProfileConfig {
+            instance: Some("https://dev.service-now.com".into()),
+            auth_type: Some("oauth".into()),
+            token: Some("t".into()),
+            ..ProfileConfig::default()
+        };
+        let basic = ProfileConfig {
+            instance: Some("https://dev.service-now.com".into()),
+            auth_type: Some("basic".into()),
+            password: Some("p".into()),
+            ..ProfileConfig::default()
+        };
+        for (section, auth_type, tail) in [
+            (&oauth, AuthType::OAuth, "--method=oauth --client-id=<id>"),
+            (&basic, AuthType::Basic, "--method=basic --username=<name>"),
+        ] {
+            assert_eq!(
+                legacy_plaintext_notice("w", section, section, auth_type, config, true),
+                format!(
+                    "profile w reads a plaintext copy of its credential from /c/config.toml; \
+                     run `servicenow auth login --profile w \
+                     --instance=https://dev.service-now.com {tail}` to store it in the DPAPI store"
+                )
+            );
+            assert_eq!(
+                legacy_plaintext_notice("w", section, section, auth_type, config, false),
+                format!(
+                    "profile w reads a plaintext copy of its credential from /c/config.toml; \
+                     run `servicenow auth login --profile w \
+                     --instance=https://dev.service-now.com {tail}` to store it in the OS keychain"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn the_legacy_login_names_the_method_the_credential_is_read_with() {
+        let config = Path::new("/c/config.toml");
+        let marked = |auth_type: &str| ProfileConfig {
+            auth_type: Some(auth_type.into()),
+            credential_store: Some("file".into()),
+            ..resumable()
+        };
+        // SERVICENOW_AUTH_TYPE can make the effective method differ from the saved one.
+        let saved_basic = marked("basic");
+        assert_eq!(
+            legacy_plaintext_notice(
+                "w",
+                &saved_basic,
+                &saved_basic,
+                AuthType::Bearer,
+                config,
+                false
+            ),
+            "profile w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth login --profile w --method=bearer` to store it in the OS keychain, or \
+             `servicenow auth login --profile w --method=bearer --credential-store plaintext` \
+             to keep it in plaintext on purpose"
+        );
+        // A blank saved method reads as unset, so `auth login` would detect one.
+        let blank = marked("  ");
+        assert_eq!(
+            legacy_plaintext_notice("w", &blank, &blank, AuthType::Basic, config, false),
+            "profile w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth login --profile w --method=basic` to store it in the OS keychain, or \
+             `servicenow auth login --profile w --method=basic --credential-store plaintext` \
+             to keep it in plaintext on purpose"
+        );
+        // A saved method that only differs in spelling needs no `--method`.
+        let spelled = marked(" Bearer ");
+        assert_eq!(
+            legacy_plaintext_notice("w", &spelled, &spelled, AuthType::Bearer, config, false),
+            "profile w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth login --profile w` to store it in the OS keychain, or \
+             `servicenow auth login --profile w --credential-store plaintext` to keep it in plaintext on purpose"
+        );
+    }
+
+    #[test]
+    fn on_a_dpapi_platform_the_notice_names_migrate_only_when_it_reads_the_same_method() {
+        let config = Path::new("/c/config.toml");
+        let untyped = resumable();
+        let blank = ProfileConfig {
+            auth_type: Some("  ".into()),
+            ..resumable()
+        };
+        // `auth migrate` reads an untyped section as basic.
+        assert_eq!(
+            legacy_plaintext_notice("w", &untyped, &untyped, AuthType::Basic, config, true),
+            "profile w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth migrate --profile w` to move it to the DPAPI store"
+        );
+        assert_eq!(
+            legacy_plaintext_notice("w", &untyped, &untyped, AuthType::Bearer, config, true),
+            "profile w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth login --profile w --method=bearer` to store it in the DPAPI store"
+        );
+        assert_eq!(
+            legacy_plaintext_notice("w", &blank, &blank, AuthType::Basic, config, true),
+            "profile w reads a plaintext copy of its credential from /c/config.toml; \
+             run `servicenow auth login --profile w --method=basic` to store it in the DPAPI store"
+        );
+    }
+
+    #[test]
+    fn the_legacy_login_names_the_values_the_command_took_from_elsewhere() {
+        let config = Path::new("/c/config.toml");
+        let saved = ProfileConfig {
+            auth_type: Some("basic".into()),
+            read_only: Some(true),
+            ..resumable()
+        };
+        // An instance from SERVICENOW_INSTANCE or `--instance`, where the
+        // section saves none or another; the same one spelled differently
+        // still resumes.
+        let elsewhere = |instance: &str, username: &str| ProfileConfig {
+            instance: Some(instance.into()),
+            username: Some(username.into()),
+            ..saved.clone()
+        };
+        let full = "servicenow auth login --profile w --instance=https://other.service-now.com \
+                    --method=basic --username=alice --read-only";
+        for (saved, used, dpapi_platform, remedy) in [
+            (
+                ProfileConfig {
+                    instance: None,
+                    ..saved.clone()
+                },
+                elsewhere("https://other.service-now.com", "alice"),
+                false,
+                format!("run `{full}` to store it in the OS keychain"),
+            ),
+            (
+                saved.clone(),
+                elsewhere("https://other.service-now.com", "alice"),
+                true,
+                format!("run `{full}` to store it in the DPAPI store"),
+            ),
+            // A username from SERVICENOW_USERNAME or `--username`.
+            (
+                saved.clone(),
+                elsewhere("https://dev.service-now.com", "bob"),
+                true,
+                "run `servicenow auth login --profile w --instance=https://dev.service-now.com \
+                 --method=basic --username=bob --read-only` to store it in the DPAPI store"
+                    .to_owned(),
+            ),
+            (
+                saved.clone(),
+                elsewhere("dev", " alice "),
+                true,
+                "run `servicenow auth migrate --profile w` to move it to the DPAPI store"
+                    .to_owned(),
+            ),
+        ] {
+            assert_eq!(
+                legacy_plaintext_notice(
+                    "w",
+                    &saved,
+                    &used,
+                    AuthType::Basic,
+                    config,
+                    dpapi_platform
+                ),
+                format!(
+                    "profile w reads a plaintext copy of its credential from /c/config.toml; {remedy}"
+                )
+            );
+        }
     }
 
     #[test]
@@ -1949,7 +2290,7 @@ mod tests {
         };
         assert_eq!(
             sign_in_command("w", &section, Some("keyring")).unwrap(),
-            "servicenow auth login w --instance=https://x.example.com --method=oauth \
+            "servicenow auth login --profile w --instance=https://x.example.com --method=oauth \
              --client-id=client-1 --scope='useraccount admin' \
              --redirect-uri=http://127.0.0.1:9000/cb --read-only --credential-store=keyring"
         );
@@ -1959,7 +2300,7 @@ mod tests {
         };
         assert_eq!(
             sign_in_command("w", &basic, None).unwrap(),
-            "servicenow auth login w --instance=<url> --method=basic --username=-alice"
+            "servicenow auth login --profile w --instance=<url> --method=basic --username=-alice"
         );
         let bearer = ProfileConfig {
             auth_type: Some("bearer".into()),
@@ -1974,7 +2315,7 @@ mod tests {
             assert_eq!(
                 sign_in_command("-w", &bearer, store).unwrap(),
                 format!(
-                    "servicenow --profile=-w auth login --instance=<url> --method=bearer{flag}"
+                    "servicenow auth login --profile=-w --instance=<url> --method=bearer{flag}"
                 )
             );
         }

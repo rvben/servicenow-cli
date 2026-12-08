@@ -549,8 +549,9 @@ impl Config {
             }
         } else if let RecordState::Unreadable(reason) = &record {
             return Err(ApiError::InvalidInput(format!(
-                "the enrollment record for {profile_name} in {} is unreadable ({reason}); run `servicenow auth login {profile_name}` to replace it",
-                records_path().display()
+                "the enrollment record for {profile_name} in {} is unreadable ({reason}); run `{}` to replace it",
+                records_path().display(),
+                crate::profile::login_command(&profile_name)
             )));
         } else if file_profile.legacy_secret(auth_type).is_some() {
             if reading {
@@ -615,11 +616,18 @@ impl Config {
                         None
                     }
                     Source::Legacy | Source::Plaintext => {
+                        let used = ProfileConfig {
+                            instance: Some(instance.clone()),
+                            username: username.clone(),
+                            ..file_profile.clone()
+                        };
                         Some(crate::profile::legacy_plaintext_notice(
                             &profile_name,
+                            &file_profile,
+                            &used,
+                            auth_type,
                             &config_path(),
                             dpapi_platform,
-                            file_profile.credential_store.as_deref() == Some("file"),
                         ))
                     }
                     Source::Dpapi { .. } => crate::profile::dpapi_plaintext_notice(
