@@ -1903,11 +1903,15 @@ async fn run_auth_login(
         instance.or_else(|| saved.as_ref().map(|value| value.instance.clone())),
         "ServiceNow instance",
     )?;
-    let method = method.or(saved
-        .as_ref()
-        .and_then(|value| value.auth_type.as_deref())
-        .map(str::parse)
-        .transpose()?);
+    // A method given on the command line replaces the saved one unread.
+    let method = match method {
+        Some(method) => Some(method),
+        None => saved
+            .as_ref()
+            .and_then(|value| value.auth_type.as_deref())
+            .map(str::parse)
+            .transpose()?,
+    };
     let username = username.or_else(|| saved.as_ref().and_then(|value| value.username.clone()));
     let client_id = client_id.or_else(|| saved.as_ref().and_then(|value| value.client_id.clone()));
     let scope = scope

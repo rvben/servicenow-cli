@@ -896,16 +896,25 @@ pub fn profile_defaults(name: &str) -> Result<Option<ProfileDefaults>, ApiError>
     } else {
         return Ok(None);
     };
-    Ok(profile.instance.as_ref().map(|instance| ProfileDefaults {
+    Ok(defaults_of(profile))
+}
+
+/// The saved values a sign-in resumes. Blank values read as unset, as
+/// `Config::load` reads them, except the instance: a saved section is resumed
+/// whenever it names one, and the sign-in asks again for a blank one, so
+/// settings such as `read_only` carry over.
+fn defaults_of(profile: &ProfileConfig) -> Option<ProfileDefaults> {
+    let trimmed = profile.trimmed();
+    profile.instance.as_ref().map(|instance| ProfileDefaults {
         instance: instance.clone(),
-        username: profile.username.clone(),
-        auth_type: profile.auth_type.clone(),
-        read_only: profile.read_only,
-        client_id: profile.client_id.clone(),
-        oauth_scope: profile.oauth_scope.clone(),
-        redirect_uri: profile.redirect_uri.clone(),
-        credential_store: profile.credential_store.clone(),
-    }))
+        username: trimmed.username,
+        auth_type: trimmed.auth_type,
+        read_only: trimmed.read_only,
+        client_id: trimmed.client_id,
+        oauth_scope: trimmed.oauth_scope,
+        redirect_uri: trimmed.redirect_uri,
+        credential_store: trimmed.credential_store,
+    })
 }
 
 pub fn profile_summaries() -> Result<Vec<ProfileSummary>, ApiError> {
@@ -1182,6 +1191,22 @@ fn parse_bool(value: &str) -> Result<bool, ApiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sign_in_resumes_a_section_with_a_blank_instance_and_keeps_its_settings() {
+        let section = ProfileConfig {
+            instance: Some("  ".into()),
+            auth_type: Some("  ".into()),
+            username: Some(" alice ".into()),
+            read_only: Some(true),
+            ..ProfileConfig::default()
+        };
+        let defaults = defaults_of(&section).expect("a section naming an instance resumes");
+        assert_eq!(defaults.read_only, Some(true));
+        assert_eq!(defaults.auth_type, None);
+        assert_eq!(defaults.username.as_deref(), Some("alice"));
+        assert!(defaults_of(&ProfileConfig::default()).is_none());
+    }
 
     /// The README's configuration table names the same variables as
     /// `ENVIRONMENT`, in the same order.

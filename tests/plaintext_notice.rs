@@ -177,7 +177,13 @@ async fn following_the_notice_removes_the_plaintext_and_the_notice() {
 /// for one without `auth_type`, which earlier versions read as basic.
 #[tokio::test]
 async fn the_notice_names_commands_that_work_for_any_profile() {
-    let cases = [(true, "auth_type = \"basic\"\n"), (false, ""), (true, "")];
+    let cases = [
+        (true, "auth_type = \"basic\"\n"),
+        (false, ""),
+        (true, ""),
+        // A blank method reads as unset, so as basic.
+        (false, "auth_type = \"  \"\n"),
+    ];
     for (option_like, auth_type) in cases {
         for (layout, _) in unchosen_layouts() {
             let mut rig = Rig::new();
@@ -642,6 +648,59 @@ async fn a_failing_json_command_ends_stderr_with_the_error_envelope() {
     let envelope: serde_json::Value =
         serde_json::from_str(lines[1]).unwrap_or_else(|error| panic!("{error}: {text}"));
     assert!(envelope["error"]["kind"].is_string(), "{text}");
+}
+
+/// `auth login PROFILE` reads a blank saved method as unset, as every other
+/// command does, instead of rejecting it.
+#[tokio::test]
+async fn sign_in_reads_a_blank_saved_method_as_unset() {
+    let mut outcomes = Vec::new();
+    for auth_type in ["auth_type = \"  \"\n", ""] {
+        let rig = Rig::new();
+        // Discovery finds nothing here, so an unset method ends in its error.
+        let server = MockServer::start().await;
+        seed(&rig, &server, auth_type, "");
+        let out = rig.run(
+            &["auth", "login", &rig.profile, "--secret-stdin"],
+            &format!("{SECRET}\n"),
+        );
+        assert!(!out.status.success(), "{}", stdout(&out));
+        outcomes.push(
+            stderr(&out)
+                .replace(&server.uri(), "SERVER")
+                .replace(&rig.profile, "PROFILE"),
+        );
+    }
+    assert!(outcomes[1].contains("auto-detect"), "{}", outcomes[1]);
+    assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// A method given to `auth login PROFILE` replaces the saved one, even one
+/// this version cannot read.
+#[tokio::test]
+async fn sign_in_with_a_method_replaces_an_unreadable_saved_one() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    seed(&rig, &server, "auth_type = \"kerberos\"\n", "");
+    let out = rig.run(
+        &[
+            "auth",
+            "login",
+            &rig.profile,
+            "--method=basic",
+            "--secret-stdin",
+        ],
+        &format!("{SECRET}\n"),
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(
+        rig.config().contains("auth_type = \"basic\""),
+        "{}",
+        rig.config()
+    );
+    let after = list_users(&rig, &[]);
+    assert!(after.status.success(), "{}", stderr(&after));
+    assert_eq!(json(&after)["result"][0]["user_name"], "alice");
 }
 
 /// `auth verify --online` refreshes an expiring OAuth access token through
