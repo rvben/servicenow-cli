@@ -53,7 +53,6 @@ similar = "3.2"
 tempfile = "3"
 terminal_size = "0.4"
 tokio = { version = "1.54.1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "time"] }
-tokio-tungstenite = "0.30"
 tokio-util = { version = "0.7", features = ["io"] }
 toml = "1.2"
 zeroize = "1.9"
@@ -61,6 +60,7 @@ zeroize = "1.9"
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 socket2 = "0.6"
+tokio-tungstenite = "0.30"
 
 [dev-dependencies]
 assert_cmd = "2"
