@@ -909,8 +909,8 @@ pub fn retire(profile: &str, how: Retire) -> Result<Retired, ApiError> {
 // ---------------------------------------------------------------------------
 
 /// Every place a plaintext copy of the profile's credential may remain: the
-/// config file while it holds one, staged copies of it, and leftover
-/// temporary files that parse as a configuration holding one.
+/// config file while it holds one, staged copies of it that may hold one,
+/// and leftover temporary files that parse as a configuration holding one.
 pub(crate) fn locations(profile: &str, file: &RawConfig) -> Vec<PathBuf> {
     let path = config_path();
     let mut found = Vec::new();
@@ -921,10 +921,40 @@ pub(crate) fn locations(profile: &str, file: &RawConfig) -> Vec<PathBuf> {
         found.push(path.clone());
     }
     if let Ok(staged) = dpapi_store::durable::staged_copies(&path) {
-        found.extend(staged);
+        found.extend(
+            staged
+                .into_iter()
+                .filter(|copy| staged_may_hold(copy, profile)),
+        );
     }
     found.extend(leftovers(profile));
     found
+}
+
+/// Whether a staged copy of the configuration may hold the profile's
+/// plaintext. Its name belongs to this tool's writes, so a copy that cannot
+/// be read or parsed counts as holding it, as does one that is not a regular
+/// file; one removed meanwhile does not.
+fn staged_may_hold(copy: &Path, profile: &str) -> bool {
+    match read_regular(copy) {
+        Ok(Some(content)) => toml::from_str::<RawConfig>(&content).map_or(true, |raw| {
+            raw.section(profile)
+                .is_some_and(ProfileConfig::holds_plaintext)
+        }),
+        Ok(None) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+/// The content of `path` when it is a regular file, or `None` for anything
+/// else (a symlink, a FIFO, a device), which is never opened: reading a FIFO
+/// would block until a writer appeared.
+fn read_regular(path: &Path) -> std::io::Result<Option<String>> {
+    if std::fs::symlink_metadata(path)?.is_file() {
+        std::fs::read_to_string(path).map(Some)
+    } else {
+        Ok(None)
+    }
 }
 
 /// Whether `name` is a `tempfile::NamedTempFile` name with the default

@@ -431,6 +431,60 @@ async fn retire_without_a_config_write_reports_young_staged_copies(command: &[&s
     );
 }
 
+/// A staged copy of the configuration counts as a plaintext copy of the
+/// profile's credential only while it may hold one: a copy that holds it, or
+/// one that cannot be read as a configuration. A copy that parses and holds
+/// no secret for the profile is not reported.
+#[tokio::test]
+async fn status_reports_a_staged_copy_only_when_it_may_hold_the_credential() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let staged = |random: &str| rig.config_dir().join(format!("config.toml.{random}.tmp"));
+    let empty = staged("0123456789abcdef");
+    let other = staged("1111111111111111");
+    let holding = staged("fedcba9876543210");
+    let unreadable = staged("abcdefabcdefabcd");
+    std::fs::write(&empty, "").unwrap();
+    std::fs::write(&other, "[profiles.other]\npassword = \"elsewhere\"\n").unwrap();
+    std::fs::write(
+        &holding,
+        format!("[profiles.{}]\npassword = \"{SECRET}\"\n", rig.profile),
+    )
+    .unwrap();
+    std::fs::write(&unreadable, "[profiles.\npassword = ").unwrap();
+    let denied = staged("dddddddddddddddd");
+    // Empty, so only its unreadability can make it count.
+    std::fs::write(&denied, "").unwrap();
+    let mut no_access = std::fs::metadata(&denied).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut no_access, 0o000);
+    std::fs::set_permissions(&denied, no_access).unwrap();
+    // Root reads a mode-000 file; it then parses as empty and holds nothing.
+    let denied_unreadable = std::fs::read(&denied).is_err();
+
+    let status = rig.run(
+        &["auth", "status", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    assert!(status.status.success(), "{}", message(&status));
+    let mut reported: Vec<String> = json(&status)["plaintextLocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|place| place.as_str().unwrap().to_owned())
+        .collect();
+    reported.sort();
+    let mut expected = vec![
+        unreadable.display().to_string(),
+        holding.display().to_string(),
+    ];
+    if denied_unreadable {
+        expected.push(denied.display().to_string());
+    }
+    expected.sort();
+    assert_eq!(reported, expected);
+}
+
 #[tokio::test]
 async fn offline_status_and_doctor_report_the_configured_powershell_only_for_dpapi() {
     let rig = Rig::new();
