@@ -415,3 +415,104 @@ async fn an_unused_legacy_field_left_after_cleanup_is_named_to_delete_by_hand() 
     assert!(!after.contains("plaintext"), "{after}");
     assert!(!after.contains("legacy"), "{after}");
 }
+
+/// The notice's sign-in, pasted into PowerShell, authenticates as the
+/// username given: a quote in it is doubled for PowerShell, not escaped the
+/// POSIX way.
+#[tokio::test]
+async fn the_notice_sign_in_pasted_into_powershell_keeps_the_username() {
+    use base64::Engine;
+    const NOTICE: &str = "plaintext copy of its credential";
+    const USERNAME: &str = "O'Brien Smith";
+    let session = Session::new();
+    let server = server().await;
+    seed(&session, &server, &format!("password = \"{SECRET}\"\n"));
+    let list = session.run(
+        &[
+            "--username",
+            USERNAME,
+            "incidents",
+            "list",
+            "--profile",
+            &session.profile,
+        ],
+        "",
+    );
+    assert!(list.status.success(), "{}", text(&list));
+    let notice = String::from_utf8_lossy(&list.stderr).into_owned();
+    assert_eq!(notice.matches(NOTICE).count(), 1, "{notice}");
+    let command = notice.split('`').nth(1).unwrap();
+    assert!(command.ends_with("--username='O''Brien Smith'"), "{notice}");
+
+    // The command as PowerShell runs it, `servicenow` on its PATH. The script
+    // goes in encoded, so no quoting of this harness's own is involved.
+    let base = session.command();
+    let mut run = Command::new("powershell");
+    for (key, value) in base.get_envs() {
+        match value {
+            Some(value) => run.env(key, value),
+            None => run.env_remove(key),
+        };
+    }
+    let bin = std::path::Path::new(base.get_program()).parent().unwrap();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = vec![bin.to_path_buf()];
+    dirs.extend(std::env::split_paths(&path));
+    let script = format!("'{SECRET}' | {command} --secret-stdin\nexit $LASTEXITCODE");
+    let utf16: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let before = server.received_requests().await.unwrap().len();
+    let signed_in = run
+        .env("PATH", std::env::join_paths(dirs).unwrap())
+        .args(["-NoProfile", "-NonInteractive", "-EncodedCommand"])
+        .arg(base64::engine::general_purpose::STANDARD.encode(utf16))
+        .output()
+        .unwrap();
+    assert!(
+        signed_in.status.success(),
+        "{command}: {}",
+        text(&signed_in)
+    );
+    let sent: Vec<String> = server.received_requests().await.unwrap()[before..]
+        .iter()
+        .filter_map(|request| request.headers.get("authorization"))
+        .map(|value| value.to_str().unwrap().to_owned())
+        .collect();
+    let expected = format!(
+        "Basic {}",
+        base64::engine::general_purpose::STANDARD.encode(format!("{USERNAME}:{SECRET}"))
+    );
+    assert!(!sent.is_empty(), "{command}");
+    assert!(
+        sent.iter().all(|header| *header == expected),
+        "{command}: {sent:?}"
+    );
+    assert!(!session.config().contains(SECRET), "{}", session.config());
+}
+
+/// A username Windows PowerShell 5.1 cannot pass to a native command intact
+/// (one holding a double quote, or ending in a backslash) shows as a
+/// placeholder in the notice's sign-in, never as a command that would sign in
+/// as someone else.
+#[tokio::test]
+async fn the_notice_puts_a_placeholder_for_a_username_powershell_cannot_pass() {
+    for username in ["O\"Brien Smith", "DOMAIN user\\"] {
+        let session = Session::new();
+        let server = server().await;
+        seed(&session, &server, &format!("password = \"{SECRET}\"\n"));
+        let list = session.run(
+            &[
+                "--username",
+                username,
+                "incidents",
+                "list",
+                "--profile",
+                &session.profile,
+            ],
+            "",
+        );
+        assert!(list.status.success(), "{}", text(&list));
+        let notice = String::from_utf8_lossy(&list.stderr).into_owned();
+        let command = notice.split('`').nth(1).unwrap();
+        assert!(command.ends_with("--username=<name>"), "{notice}");
+    }
+}

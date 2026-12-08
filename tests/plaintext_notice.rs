@@ -6,7 +6,9 @@
 #[allow(dead_code)]
 mod rig;
 
-use std::process::Output;
+use std::process::{Command, Output};
+
+use base64::Engine as _;
 
 use rig::{Rig, dpapi_platform, json, stderr, stdout, user_server};
 use wiremock::matchers::{method, path};
@@ -625,6 +627,112 @@ async fn a_newline_in_the_config_path_does_not_split_the_notice() {
         "{text}"
     );
     assert!(text.contains("line\\nbreak"), "{text}");
+}
+
+/// The notice a basic profile whose username comes from the environment
+/// prints, for `username`: its one line, after checking it is one line.
+async fn notice_for_username(rig: &Rig, server: &MockServer, username: &str) -> String {
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\nauth_type = \"basic\"\ninstance = \"{uri}\"\n{lines}",
+            p = rig.profile,
+            uri = server.uri(),
+            lines = file_layout().replace("PROFILE", &rig.profile),
+        ),
+    )
+    .unwrap();
+    let out = list_users_with(rig, &[], &[("SERVICENOW_USERNAME", username)]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stderr(&out);
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(
+        text.starts_with("warning: ") && text.contains(NOTICE),
+        "{text}"
+    );
+    text
+}
+
+/// A value the notice's command carries is quoted for the shell it is pasted
+/// into: run there, the command saves the value as given.
+#[tokio::test]
+async fn the_notice_command_pasted_into_a_shell_signs_in_with_the_value_given() {
+    if dpapi_platform() {
+        // There the first load migrates by the saved values, as in
+        // the_notice_names_the_instance_and_username_the_environment_supplies.
+        return;
+    }
+    const USERNAME: &str = "o'brien x";
+    let shells: Vec<&str> = ["sh", "dash", "bash", "zsh"]
+        .into_iter()
+        .filter(|shell| Command::new(shell).arg("-c").arg("true").output().is_ok())
+        .collect();
+    assert!(shells.contains(&"sh"), "{shells:?}");
+    for shell in shells {
+        let rig = Rig::new();
+        let server = user_server().await;
+        let text = notice_for_username(&rig, &server, USERNAME).await;
+        let command = text.split('`').nth(1).unwrap();
+        let before = server.received_requests().await.unwrap().len();
+
+        // The command as the user's shell runs it, `servicenow` on its PATH.
+        let base = rig.command();
+        let mut run = Command::new(shell);
+        for (key, value) in base.get_envs() {
+            match value {
+                Some(value) => run.env(key, value),
+                None => run.env_remove(key),
+            };
+        }
+        let bin = std::path::Path::new(base.get_program()).parent().unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut dirs = vec![bin.to_path_buf()];
+        dirs.extend(std::env::split_paths(&path));
+        let signed_in = run
+            .env("PATH", std::env::join_paths(dirs).unwrap())
+            .arg("-c")
+            .arg(format!(
+                "printf '%s\\n' {SECRET} | {command} --secret-stdin"
+            ))
+            .output()
+            .unwrap();
+        assert!(
+            signed_in.status.success(),
+            "{shell}: {command}: {}",
+            stderr(&signed_in)
+        );
+        // The sign-in authenticated as the username the notice carried.
+        let sent: Vec<String> = server.received_requests().await.unwrap()[before..]
+            .iter()
+            .filter_map(|request| request.headers.get("authorization"))
+            .map(|value| value.to_str().unwrap().to_owned())
+            .collect();
+        let expected = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{USERNAME}:{SECRET}"))
+        );
+        assert!(!sent.is_empty(), "{shell}: {command}");
+        assert!(
+            sent.iter().all(|header| *header == expected),
+            "{shell}: {command}: {sent:?}"
+        );
+        assert!(!rig.config().contains(SECRET), "{}", rig.config());
+    }
+}
+
+/// A value holding a control character has no quoting every shell reads
+/// back on one line, so the notice's command names a placeholder for it.
+#[tokio::test]
+async fn the_notice_puts_a_placeholder_for_a_username_holding_a_newline() {
+    if dpapi_platform() {
+        return;
+    }
+    let rig = Rig::new();
+    let server = user_server().await;
+    let text = notice_for_username(&rig, &server, "o'brien\nx").await;
+    let command = text.split('`').nth(1).unwrap();
+    assert!(command.ends_with(" --username=<name>"), "{text}");
 }
 
 /// In JSON mode the notice comes before the error envelope, which stays the

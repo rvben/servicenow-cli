@@ -1811,7 +1811,9 @@ pub enum AutoMigrated {
 }
 
 /// The `auth login` command that signs `profile` in again with the values
-/// its section records, with a placeholder for each binding field it lacks.
+/// its section records, with a placeholder for each binding field it lacks
+/// and for each value no shell reads back from one line (one holding a
+/// control character).
 /// It names every setting the login writes, so running it keeps them, and
 /// `store` when it is one `--credential-store` accepts (not the legacy
 /// `file` marker, whose credential the login moves to the default store).
@@ -1835,42 +1837,49 @@ fn sign_in_command_as(
     auth_type: AuthType,
     store: Option<&str>,
 ) -> String {
-    let value = |saved: &Option<String>, placeholder: &str| {
+    let value = |saved: Option<&str>, placeholder: &str| {
         saved
-            .as_deref()
+            .filter(|word| spellable(word, cfg!(windows)))
             .map_or_else(|| placeholder.to_owned(), shell_word)
     };
     let mut command = format!(
         "{} --instance={} --method={}",
         login_command(profile),
         // An instance `auth login` would reject (one carrying credentials,
-        // say) is never echoed: the placeholder stands in for it.
-        section
-            .instance
-            .as_deref()
-            .and_then(|instance| normalize_instance(instance).ok())
-            .map_or_else(|| "<url>".to_owned(), |instance| shell_word(&instance)),
+        // say) is never echoed: the placeholder stands in for it, as for any
+        // value the shell cannot pass intact.
+        value(
+            section
+                .instance
+                .as_deref()
+                .and_then(|instance| normalize_instance(instance).ok())
+                .as_deref(),
+            "<url>"
+        ),
         auth_type.as_str()
     );
     match auth_type {
         AuthType::Basic => {
             command.push_str(&format!(
                 " --username={}",
-                value(&section.username, "<name>")
+                value(section.username.as_deref(), "<name>")
             ));
         }
         AuthType::OAuth => {
             command.push_str(&format!(
                 " --client-id={}",
-                value(&section.client_id, "<id>")
+                value(section.client_id.as_deref(), "<id>")
             ));
             // `auth login` given `--instance` reads no saved settings, so the
             // command carries every one it would otherwise reset.
-            if let Some(scope) = &section.oauth_scope {
-                command.push_str(&format!(" --scope={}", shell_word(scope)));
+            if let Some(scope) = section.oauth_scope.as_deref() {
+                command.push_str(&format!(" --scope={}", value(Some(scope), "<scope>")));
             }
-            if let Some(redirect_uri) = &section.redirect_uri {
-                command.push_str(&format!(" --redirect-uri={}", shell_word(redirect_uri)));
+            if let Some(redirect_uri) = section.redirect_uri.as_deref() {
+                command.push_str(&format!(
+                    " --redirect-uri={}",
+                    value(Some(redirect_uri), "<uri>")
+                ));
             }
         }
         AuthType::Browser | AuthType::Bearer => {}
@@ -1901,9 +1910,31 @@ pub fn login_command(profile: &str) -> String {
     format!("servicenow auth login {}", profile_option(profile))
 }
 
-/// `word` as one shell word: unchanged when it holds only characters no
-/// shell treats specially, else single-quoted.
+/// Whether advice can spell out `word` for the shell it is pasted into
+/// (PowerShell when `windows`). A placeholder stands in for any other value.
+/// No quoting every POSIX shell reads keeps a control character on a single
+/// line. Windows PowerShell 5.1 passes a native command a quoted argument
+/// without escaping an embedded `"`, or a trailing `\` that then escapes the
+/// closing quote, so the command would receive a different value.
+fn spellable(word: &str, windows: bool) -> bool {
+    !word.chars().any(char::is_control)
+        && !(windows && (word.contains('"') || word.ends_with('\\')))
+}
+
+/// `word` as one word of the shell advice is pasted into: PowerShell on
+/// Windows, a POSIX shell elsewhere (WSL included). Advice passes only a
+/// [`spellable`] word.
 fn shell_word(word: &str) -> String {
+    if cfg!(windows) {
+        powershell_word(word)
+    } else {
+        posix_word(word)
+    }
+}
+
+/// `word` for a POSIX shell (sh, dash, bash, zsh): unchanged when it holds
+/// only characters no shell treats specially, else single-quoted.
+fn posix_word(word: &str) -> String {
     // zsh expands a word starting with `=` to a command path.
     let plain = !word.is_empty()
         && !word.starts_with('=')
@@ -1914,6 +1945,30 @@ fn shell_word(word: &str) -> String {
         word.to_owned()
     } else {
         format!("'{}'", word.replace('\'', "'\\''"))
+    }
+}
+
+/// `word` for PowerShell: unchanged when it is a plain word there (one that
+/// starts with a letter and holds no `,`, which makes an array), else
+/// single-quoted with every kind of single quote PowerShell reads doubled.
+fn powershell_word(word: &str) -> String {
+    const SINGLE: &[char] = &['\'', '\u{2018}', '\u{2019}', '\u{201A}', '\u{201B}'];
+    let plain = word.starts_with(|c: char| c.is_ascii_alphabetic())
+        && word
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_.:/@%+=".contains(c));
+    if plain {
+        word.to_owned()
+    } else {
+        let mut quoted = String::from("'");
+        for c in word.chars() {
+            if SINGLE.contains(&c) {
+                quoted.push(c);
+            }
+            quoted.push(c);
+        }
+        quoted.push('\'');
+        quoted
     }
 }
 
@@ -2050,23 +2105,32 @@ mod tests {
             credential_store: Some("file".into()),
             ..resumable()
         };
+        // On Windows the advice is quoted for PowerShell, which quotes a word
+        // that does not start with a letter.
+        let w = if cfg!(windows) { "'-w'" } else { "-w" };
         assert_eq!(
             legacy_plaintext_notice("-w", &untyped, &untyped, AuthType::Basic, config, false),
-            "profile -w reads a plaintext copy of its credential from /c/config.toml; \
-             run `servicenow auth login --profile=-w --method=basic` to store it in the OS keychain, or \
-             `servicenow auth login --profile=-w --method=basic --credential-store plaintext` \
-             to keep it in plaintext on purpose"
+            format!(
+                "profile -w reads a plaintext copy of its credential from /c/config.toml; \
+                 run `servicenow auth login --profile={w} --method=basic` to store it in the OS \
+                 keychain, or `servicenow auth login --profile={w} --method=basic \
+                 --credential-store plaintext` to keep it in plaintext on purpose"
+            )
         );
         assert_eq!(
             legacy_plaintext_notice("-w", &untyped, &untyped, AuthType::Basic, config, true),
-            "profile -w reads a plaintext copy of its credential from /c/config.toml; \
-             run `servicenow auth migrate --profile=-w` to move it to the DPAPI store"
+            format!(
+                "profile -w reads a plaintext copy of its credential from /c/config.toml; \
+                 run `servicenow auth migrate --profile={w}` to move it to the DPAPI store"
+            )
         );
         assert_eq!(
             remaining_plaintext_notice("-w", &[config.to_path_buf()], config, &[]).unwrap(),
-            "profile -w is in the DPAPI store, but a plaintext copy of its credential remains in \
-             /c/config.toml; run `servicenow auth verify --profile=-w`, then run \
-             `servicenow auth forget-plaintext --profile=-w`"
+            format!(
+                "profile -w is in the DPAPI store, but a plaintext copy of its credential remains \
+                 in /c/config.toml; run `servicenow auth verify --profile={w}`, then run \
+                 `servicenow auth forget-plaintext --profile={w}`"
+            )
         );
     }
 
@@ -2298,9 +2362,18 @@ mod tests {
             username: Some("-alice".into()),
             ..ProfileConfig::default()
         };
+        // On Windows the advice is quoted for PowerShell, which quotes a word
+        // that does not start with a letter.
+        let (alice, w) = if cfg!(windows) {
+            ("'-alice'", "'-w'")
+        } else {
+            ("-alice", "-w")
+        };
         assert_eq!(
             sign_in_command("w", &basic, None).unwrap(),
-            "servicenow auth login --profile w --instance=<url> --method=basic --username=-alice"
+            format!(
+                "servicenow auth login --profile w --instance=<url> --method=basic --username={alice}"
+            )
         );
         let bearer = ProfileConfig {
             auth_type: Some("bearer".into()),
@@ -2315,22 +2388,86 @@ mod tests {
             assert_eq!(
                 sign_in_command("-w", &bearer, store).unwrap(),
                 format!(
-                    "servicenow auth login --profile=-w --instance=<url> --method=bearer{flag}"
+                    "servicenow auth login --profile={w} --instance=<url> --method=bearer{flag}"
                 )
             );
         }
     }
 
     #[test]
-    fn shell_word_keeps_plain_values_and_quotes_the_rest() {
-        assert_eq!(shell_word("https://x.example.com"), "https://x.example.com");
-        assert_eq!(shell_word("a.b@example.com"), "a.b@example.com");
-        assert_eq!(shell_word("jane doe"), "'jane doe'");
-        assert_eq!(shell_word("o'brien"), "'o'\\''brien'");
-        assert_eq!(shell_word("$(id)"), "'$(id)'");
-        assert_eq!(shell_word(""), "''");
-        assert_eq!(shell_word("=ls"), "'=ls'");
-        assert_eq!(shell_word("a=b"), "a=b");
+    fn spellable_refuses_what_the_target_shell_cannot_pass_intact() {
+        for windows in [false, true] {
+            assert!(spellable("O'Brien Smith", windows));
+            assert!(spellable(r"C:\dir\name", windows));
+            assert!(!spellable("a\nb", windows));
+            assert!(!spellable("a\tb", windows));
+        }
+        assert!(spellable("say \"hi\"", false));
+        assert!(!spellable("say \"hi\"", true));
+        assert!(spellable("ends in \\", false));
+        assert!(!spellable("ends in \\", true));
+    }
+
+    #[test]
+    fn posix_word_keeps_plain_values_and_quotes_the_rest() {
+        assert_eq!(posix_word("https://x.example.com"), "https://x.example.com");
+        assert_eq!(posix_word("a.b@example.com"), "a.b@example.com");
+        assert_eq!(posix_word("jane doe"), "'jane doe'");
+        assert_eq!(posix_word("o'brien"), "'o'\\''brien'");
+        assert_eq!(posix_word("$(id)"), "'$(id)'");
+        assert_eq!(posix_word(""), "''");
+        assert_eq!(posix_word("=ls"), "'=ls'");
+        assert_eq!(posix_word("a=b"), "a=b");
+    }
+
+    #[test]
+    fn powershell_word_keeps_plain_values_and_quotes_the_rest() {
+        assert_eq!(
+            powershell_word("https://x.example.com"),
+            "https://x.example.com"
+        );
+        assert_eq!(powershell_word("a.b@example.com"), "a.b@example.com");
+        assert_eq!(powershell_word("jane doe"), "'jane doe'");
+        assert_eq!(powershell_word("o'brien"), "'o''brien'");
+        assert_eq!(
+            powershell_word("o\u{2019}brien"),
+            "'o\u{2019}\u{2019}brien'"
+        );
+        assert_eq!(powershell_word("$(id)"), "'$(id)'");
+        assert_eq!(powershell_word(""), "''");
+        assert_eq!(powershell_word("a,b"), "'a,b'");
+        assert_eq!(powershell_word("@a"), "'@a'");
+        assert_eq!(powershell_word("1e3"), "'1e3'");
+        assert_eq!(powershell_word("a\"`$b"), "'a\"`$b'");
+    }
+
+    #[test]
+    fn sign_in_command_puts_a_placeholder_for_a_value_holding_a_control_character() {
+        // No quoting reads back the same in sh, dash, bash, zsh and
+        // PowerShell for a newline, so such a value is never spelled out.
+        let oauth = ProfileConfig {
+            instance: Some("https://x.exa\nmple.com".into()),
+            auth_type: Some("oauth".into()),
+            client_id: Some("c\u{85}1".into()),
+            oauth_scope: Some("a\tb".into()),
+            redirect_uri: Some("http://127.0.0.1/c\rb".into()),
+            ..ProfileConfig::default()
+        };
+        assert_eq!(
+            sign_in_command("w", &oauth, None).unwrap(),
+            "servicenow auth login --profile w --instance=<url> --method=oauth \
+             --client-id=<id> --scope=<scope> --redirect-uri=<uri>"
+        );
+        let basic = ProfileConfig {
+            instance: Some("https://x.example.com".into()),
+            username: Some("o'brien\nx".into()),
+            ..ProfileConfig::default()
+        };
+        assert_eq!(
+            sign_in_command("w", &basic, None).unwrap(),
+            "servicenow auth login --profile w --instance=https://x.example.com \
+             --method=basic --username=<name>"
+        );
     }
 
     #[test]
