@@ -2135,6 +2135,32 @@ mod tests {
         );
     }
 
+    /// A blank redirect URI, which the commands read as unset, is left out of
+    /// the sign-in the notice names. A blank scope is named as blank, so the
+    /// sign-in again requests no scope rather than the default one.
+    #[test]
+    fn the_legacy_sign_in_keeps_a_blank_scope_and_leaves_out_a_blank_redirect_uri() {
+        let saved = ProfileConfig {
+            instance: Some("https://dev.service-now.com".into()),
+            auth_type: Some("oauth".into()),
+            client_id: Some("c".into()),
+            oauth_scope: Some(" ".into()),
+            redirect_uri: Some("  ".into()),
+            token: Some("t".into()),
+            ..ProfileConfig::default()
+        };
+        let used = ProfileConfig {
+            instance: Some("https://other.service-now.com".into()),
+            ..saved.clone()
+        };
+        assert_eq!(
+            legacy_plaintext_notice("w", &saved, &used, AuthType::OAuth, Path::new("/c"), false),
+            "profile w reads a plaintext copy of its credential from /c; run \
+             `servicenow auth login --profile w --instance=https://other.service-now.com \
+             --method=oauth --client-id=c --scope=''` to store it in the OS keychain"
+        );
+    }
+
     /// `auth migrate` and a resumed `auth login` need the username or client
     /// ID the method binds saved, so without one the notice names the full
     /// sign-in, even where the command used none either.

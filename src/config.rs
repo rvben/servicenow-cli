@@ -152,15 +152,20 @@ pub struct ProfileConfig {
 
 impl ProfileConfig {
     /// The section with its identity fields (instance, auth type, username,
-    /// client id) read as `Config::load` reads them: trimmed, and blank as
-    /// absent. Records and checks built from a section use this, so they
-    /// match what every command later compares them with.
+    /// client id) and OAuth redirect URI read as `Config::load` reads them:
+    /// trimmed, and blank as absent. Records and checks built from a section
+    /// use this, so they match what every command later compares them with.
+    /// The OAuth scope is trimmed but a blank one is kept: `auth login
+    /// --scope=''` saves it to request no scope, which differs from the
+    /// default scope an absent one means.
     pub(crate) fn trimmed(&self) -> ProfileConfig {
         let mut section = self.clone();
         section.instance = normalize(section.instance);
         section.auth_type = normalize(section.auth_type);
         section.username = normalize(section.username);
         section.client_id = normalize(section.client_id);
+        section.oauth_scope = section.oauth_scope.map(|scope| scope.trim().to_owned());
+        section.redirect_uri = normalize(section.redirect_uri);
         section
     }
 
@@ -900,9 +905,10 @@ pub fn profile_defaults(name: &str) -> Result<Option<ProfileDefaults>, ApiError>
 }
 
 /// The saved values a sign-in resumes. Blank values read as unset, as
-/// `Config::load` reads them, except the instance: a saved section is resumed
-/// whenever it names one, and the sign-in asks again for a blank one, so
-/// settings such as `read_only` carry over.
+/// `Config::load` reads them, except the instance and the OAuth scope: a
+/// saved section is resumed whenever it names an instance, and the sign-in
+/// asks again for a blank one, so settings such as `read_only` carry over; a
+/// blank scope is resumed as blank, as [`ProfileConfig::trimmed`] says.
 fn defaults_of(profile: &ProfileConfig) -> Option<ProfileDefaults> {
     let trimmed = profile.trimmed();
     profile.instance.as_ref().map(|instance| ProfileDefaults {
@@ -1301,6 +1307,36 @@ mod tests {
         assert!(!encoded.contains("password"));
         assert!(!encoded.contains("token"));
         assert!(encoded.contains("credential_store"));
+    }
+
+    /// A blank redirect URI reads as unset, as `Config::load` reads it, so a
+    /// sign-in resuming the profile uses the default rather than a blank one
+    /// it rejects. A blank scope, which `auth login --scope=''` saves to
+    /// request no scope, is resumed as blank rather than as the default.
+    #[test]
+    fn a_resumed_sign_in_keeps_a_blank_scope_and_reads_a_blank_redirect_uri_as_unset() {
+        let profile = ProfileConfig {
+            instance: Some("https://x.example.com".into()),
+            auth_type: Some("oauth".into()),
+            client_id: Some("c".into()),
+            oauth_scope: Some(" ".into()),
+            redirect_uri: Some("  ".into()),
+            ..ProfileConfig::default()
+        };
+        let defaults = defaults_of(&profile).unwrap();
+        assert_eq!(defaults.oauth_scope.as_deref(), Some(""));
+        assert_eq!(defaults.redirect_uri, None);
+        let spaced = ProfileConfig {
+            oauth_scope: Some(" useraccount ".into()),
+            redirect_uri: Some(" http://127.0.0.1:9000/cb ".into()),
+            ..profile
+        };
+        let defaults = defaults_of(&spaced).unwrap();
+        assert_eq!(defaults.oauth_scope.as_deref(), Some("useraccount"));
+        assert_eq!(
+            defaults.redirect_uri.as_deref(),
+            Some("http://127.0.0.1:9000/cb")
+        );
     }
 
     #[test]
