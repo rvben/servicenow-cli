@@ -640,6 +640,9 @@ impl Config {
                         &file_profile,
                         &pair.file,
                         auth_type,
+                        stored_credential
+                            .as_ref()
+                            .expect("a DPAPI source carries the credential it read"),
                     ),
                     Source::None | Source::Environment | Source::Keyring => None,
                 }

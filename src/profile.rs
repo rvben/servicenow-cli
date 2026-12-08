@@ -1064,6 +1064,23 @@ fn superseded_by(plain: &StoredCredential, stored: &StoredCredential) -> bool {
     }
 }
 
+/// Whether the plaintext `forget-plaintext` checks in `section` (the inline
+/// credential and the legacy field `auth_type` reads) holds a secret the
+/// `stored` credential lacks, so `forget-plaintext` keeps it.
+fn holds_newer_plaintext(
+    section: &ProfileConfig,
+    auth_type: AuthType,
+    stored: &StoredCredential,
+) -> bool {
+    let section = section.trimmed();
+    section
+        .legacy_secret(auth_type)
+        .and_then(|secret| legacy_credential(auth_type, secret))
+        .into_iter()
+        .chain(section.credential.clone())
+        .any(|plain| !superseded_by(&plain, stored))
+}
+
 /// Refuses a profile the configuration file has no section for.
 fn require_section(profile: &str) -> Result<(), ApiError> {
     validate_profile_name(profile)?;
@@ -1143,18 +1160,11 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
         .ok_or_else(|| ApiError::NotFound(format!("config profile '{profile}'")))?
         .trimmed();
     let auth_type = auth_type_of(&section)?;
-    let plaintext = section
-        .legacy_secret(auth_type)
-        .and_then(|secret| legacy_credential(auth_type, secret))
-        .into_iter()
-        .chain(section.credential.clone());
-    for plain in plaintext {
-        if !superseded_by(&plain, &stored) {
-            return Err(ApiError::InvalidInput(format!(
-                "the plaintext credential of {profile} differs from the one in the DPAPI store, so it is kept; to store it, run `{} --credential-store dpapi`",
-                login_command(profile)
-            )));
-        }
+    if holds_newer_plaintext(&section, auth_type, &stored) {
+        return Err(ApiError::InvalidInput(format!(
+            "the plaintext credential of {profile} differs from the one in the DPAPI store, so it is kept; to store it, run `{} --credential-store dpapi`",
+            login_command(profile)
+        )));
     }
     let mut file = held.pair.file.clone();
     let section = section_mut(&mut file, profile)?;
@@ -1198,6 +1208,10 @@ pub struct Verified {
     /// The notice for a credential read from a `file` marker, which an
     /// earlier version may have written without the user choosing plaintext.
     pub plaintext_notice: Option<String>,
+    /// When the profile is in the DPAPI store and its config section holds
+    /// a plaintext secret the store lacks, which `forget-plaintext` keeps:
+    /// what that means and the two ways out of it.
+    pub newer_plaintext: Option<String>,
 }
 
 /// The refusal for a profile whose secret is a legacy inline `password` or
@@ -1339,22 +1353,76 @@ pub fn legacy_plaintext_notice(
 }
 
 /// The notice for a profile that authenticates as `auth_type` from the DPAPI
-/// store, from the plaintext that remains for it: `None` when none does.
-/// `forget-plaintext` clears what `clear_superseded` clears and keeps the
-/// legacy fields this sign-in does not use, so those are named apart.
+/// store, holding `stored`, from the plaintext that remains for it: `None`
+/// when none does. `forget-plaintext` clears what `clear_superseded` clears
+/// and keeps the legacy fields this sign-in does not use, so those are named
+/// apart. A plaintext secret the store lacks is one `forget-plaintext`
+/// refuses to remove, so the notice leads to storing it instead. A saved
+/// method that `stored` does not match, which `SERVICENOW_AUTH_TYPE` can
+/// override, fails `verify` and `forget-plaintext` whatever plaintext
+/// remains, so the notice names that mismatch and the sign-in that ends it.
 pub(crate) fn dpapi_plaintext_notice(
     profile: &str,
     section: &ProfileConfig,
     file: &RawConfig,
     auth_type: AuthType,
+    stored: &StoredCredential,
 ) -> Option<String> {
+    // `auth_type` is the method `SERVICENOW_AUTH_TYPE` can select. `verify`
+    // and `forget-plaintext` check the saved one, which no cleanup satisfies
+    // while it differs from the stored sign-in.
+    if let Ok(saved) = auth_type_of(section)
+        && saved.as_str() != kind_of(stored)
+    {
+        return Some(format!(
+            "profile {profile} is in the DPAPI store with a {} sign-in, but its config saves the {} method, which `auth verify` and `auth forget-plaintext` check; run `{} --credential-store dpapi` to sign in with it",
+            kind_of(stored),
+            saved.as_str(),
+            login_command(profile)
+        ));
+    }
     let config = config_path();
+    if holds_newer_plaintext(section, auth_type, stored) {
+        return Some(newer_plaintext_notice(profile, section, auth_type, &config));
+    }
     let (in_file, unused) = section.clone().clear_superseded(auth_type);
     let copies: Vec<_> = locations(profile, file)
         .into_iter()
         .filter(|path| in_file || *path != config)
         .collect();
     remaining_plaintext_notice(profile, &Copies::of(profile, &copies), &config, &unused)
+}
+
+/// The notice for a profile in the DPAPI store, signing in as `auth_type`
+/// with `section`, whose plaintext credential in `config` differs from the
+/// stored one.
+fn newer_plaintext_notice(
+    profile: &str,
+    section: &ProfileConfig,
+    auth_type: AuthType,
+    config: &Path,
+) -> String {
+    format!(
+        "profile {profile} is in the DPAPI store, but {}",
+        newer_plaintext_steps(profile, section, auth_type, config)
+    )
+}
+
+/// What a plaintext credential in `config` that differs from the stored one
+/// means, and the two ways out of it. The sign-in that stores it keeps the
+/// method `auth_type` and the values `section` saves, as the sign-in a
+/// legacy credential's notice names does.
+fn newer_plaintext_steps(
+    profile: &str,
+    section: &ProfileConfig,
+    auth_type: AuthType,
+    config: &Path,
+) -> String {
+    format!(
+        "the plaintext credential in {config} differs from the stored one, so `forget-plaintext` keeps it; run `{} --credential-store dpapi` to store it, or delete it from {config} by hand to keep the stored one",
+        legacy_login(profile, section, section, auth_type),
+        config = one_line(config)
+    )
 }
 
 /// The notice for a command that authenticated from the DPAPI store while
@@ -1547,7 +1615,7 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
     // As for any command that authenticates: plaintext the user never chose,
     // read from the `file` marker or left over beside the DPAPI store.
     let plaintext_notice = if enrolled {
-        dpapi_plaintext_notice(profile, &section, &pair.file, auth_type)
+        dpapi_plaintext_notice(profile, &section, &pair.file, auth_type, &credential)
     } else if backend == "config-file" && section.credential_store.as_deref() == Some("file") {
         Some(legacy_plaintext_notice(
             profile,
@@ -1560,6 +1628,8 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
     } else {
         None
     };
+    let newer_plaintext = (enrolled && holds_newer_plaintext(&section, auth_type, &credential))
+        .then(|| newer_plaintext_steps(profile, &section, auth_type, &config_path()));
     Ok(Verified {
         profile: profile.into(),
         backend,
@@ -1568,6 +1638,7 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
         username,
         auth_type,
         plaintext_notice,
+        newer_plaintext,
     })
 }
 

@@ -1254,7 +1254,16 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 outln!("Profile {profile} has no plaintext credential to move.");
             } else if !migrated {
                 let copies = profile::Copies::of(&profile, &remaining);
-                if enrolled {
+                // The check `forget-plaintext` makes: when it fails, so
+                // would the cleanup, so its failure is the answer.
+                let newer = if enrolled {
+                    profile::verify(&profile)?.newer_plaintext
+                } else {
+                    None
+                };
+                if let Some(steps) = newer {
+                    outln!("Profile {profile} has no credential left to move, but {steps}.");
+                } else if enrolled {
                     outln!(
                         "Profile {profile} has no credential left to move, but a plaintext copy {copies}; run `servicenow auth verify {option}`, then `servicenow auth forget-plaintext {option}`.",
                         option = profile::profile_option(&profile)

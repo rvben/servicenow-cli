@@ -295,6 +295,123 @@ async fn forget_plaintext_removes_the_legacy_secret_after_the_store_entry_is_che
     assert!(status.status.success(), "{}", stderr(&status));
 }
 
+/// A plaintext password changed after migration is one `forget-plaintext`
+/// refuses to remove, so the notice names storing it instead, and following
+/// that ends the notice.
+#[tokio::test]
+async fn the_notice_for_a_changed_plaintext_password_leads_to_storing_it() {
+    const NEWER: &str = "fixture-newer-password";
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let config_path = rig.config_dir().join("config.toml");
+    let config = rig.config();
+    assert!(config.contains(SECRET), "{config}");
+    std::fs::write(&config_path, config.replace(SECRET, NEWER)).unwrap();
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let text = String::from_utf8_lossy(&verify.stderr).into_owned();
+    assert!(
+        text.contains(&format!(
+            "profile {p} is in the DPAPI store, but the plaintext credential in {} differs from the stored one, so `forget-plaintext` keeps it; run `servicenow auth login --profile {p} --credential-store dpapi` to store it, or delete it from {} by hand to keep the stored one",
+            config_path.display(),
+            config_path.display(),
+            p = rig.profile
+        )),
+        "{text}"
+    );
+    assert!(
+        !text.contains("then run `servicenow auth forget-plaintext"),
+        "{text}"
+    );
+    let migrate = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    assert!(
+        stdout(&migrate).contains(&format!(
+            "Profile {} has no credential left to move, but the plaintext credential in {} differs from the stored one, so `forget-plaintext` keeps it;",
+            rig.profile,
+            config_path.display()
+        )),
+        "{}",
+        stdout(&migrate)
+    );
+    let forget = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(!forget.status.success(), "{}", message(&forget));
+
+    let login = rig.run(
+        &[
+            "auth",
+            "login",
+            "--profile",
+            &rig.profile,
+            "--credential-store",
+            "dpapi",
+            "--secret-stdin",
+        ],
+        &format!("{NEWER}\n"),
+    );
+    assert!(login.status.success(), "{}", message(&login));
+    let config = rig.config();
+    assert!(!config.contains(NEWER), "{config}");
+    let after = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(after.status.success(), "{}", message(&after));
+    let after = String::from_utf8_lossy(&after.stderr).into_owned();
+    assert!(!after.contains("plaintext"), "{after}");
+}
+
+/// The sign-in the notice names for a changed plaintext password signs in
+/// as the method the profile is enrolled with, also for a 0.1 profile that
+/// saves no `auth_type`, where `auth login` would otherwise detect one from
+/// an instance that may not say.
+#[tokio::test]
+async fn the_changed_password_sign_in_keeps_the_method_of_a_profile_that_saves_none() {
+    const NEWER: &str = "fixture-newer-password";
+    let rig = Rig::new();
+    // Answers only the user lookup, so detecting a method fails.
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+            p = rig.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let config = rig.config();
+    assert!(
+        config.contains(SECRET) && !config.contains("auth_type"),
+        "{config}"
+    );
+    std::fs::write(rig.config_path(), config.replace(SECRET, NEWER)).unwrap();
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let text = stderr(&verify);
+    let advised = text
+        .split("; run `")
+        .nth(1)
+        .and_then(|rest| rest.split('`').next())
+        .unwrap_or_else(|| panic!("no advised command in {text}"));
+    let mut words: Vec<&str> = advised.split(' ').skip(1).collect();
+    assert!(words.contains(&"--credential-store"), "{advised}");
+    words.push("--secret-stdin");
+    let login = rig.run(&words, &format!("{NEWER}\n"));
+    assert!(login.status.success(), "{advised}: {}", message(&login));
+    let after = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(after.status.success(), "{}", message(&after));
+    assert!(!stderr(&after).contains("differs"), "{}", stderr(&after));
+}
+
 /// Seeds an interrupted earlier writer's temporary copy of the config
 /// holding the profile's secret, and one of an unrelated configuration.
 fn seed_leftovers(rig: &Rig) -> (std::path::PathBuf, std::path::PathBuf) {
@@ -3787,4 +3904,71 @@ async fn the_orphaned_record_advice_removes_the_record_as_printed() {
     let removed = rig.run(&args, "");
     assert!(removed.status.success(), "{command}: {}", message(&removed));
     assert!(!rig.records().contains(&other), "{}", rig.records());
+}
+
+/// A config edited to save another method than the stored sign-in, read
+/// with `SERVICENOW_AUTH_TYPE` selecting the stored one: `verify` and
+/// `forget-plaintext` check the saved method, so the notice reports the
+/// mismatch and how to end it, never a field to delete or a cleanup that
+/// cannot succeed.
+#[tokio::test]
+async fn the_notice_reports_a_saved_method_the_stored_sign_in_does_not_match() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forgotten.status.success(), "{}", message(&forgotten));
+    let edited = rig.config().replacen(
+        "auth_type = \"basic\"\n",
+        "auth_type = \"bearer\"\ntoken = \"fixture-saved-token\"\n",
+        1,
+    );
+    assert!(edited.contains("fixture-saved-token"), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+
+    let out = rig.run_with(
+        &["incident", "list", "--profile", &rig.profile],
+        "",
+        &[("SERVICENOW_AUTH_TYPE", "basic")],
+    );
+    let text = stderr(&out);
+    assert!(
+        text.contains(&format!(
+            "profile {p} is in the DPAPI store with a basic sign-in, but its config saves the bearer method, which `auth verify` and `auth forget-plaintext` check; run `servicenow auth login --profile {p} --credential-store dpapi` to sign in with it",
+            p = rig.profile
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("by hand"), "{text}");
+
+    let login = rig.run(
+        &[
+            "auth",
+            "login",
+            "--profile",
+            &rig.profile,
+            "--credential-store",
+            "dpapi",
+            "--secret-stdin",
+        ],
+        "fixture-saved-token\n",
+    );
+    assert!(login.status.success(), "{}", message(&login));
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    assert_eq!(
+        json(&verify)["credentialStore"],
+        "wsl-dpapi",
+        "{}",
+        stdout(&verify)
+    );
+    assert!(
+        !stderr(&verify).contains("DPAPI store"),
+        "{}",
+        stderr(&verify)
+    );
+    let config = rig.config();
+    assert!(!config.contains("fixture-saved-token"), "{config}");
 }

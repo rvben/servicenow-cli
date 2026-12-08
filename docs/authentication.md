@@ -398,6 +398,11 @@ servicenow auth verify --profile work
 servicenow auth forget-plaintext --profile work
 ```
 
+If you changed the plaintext secret after the move, `forget-plaintext` keeps
+it, so the notice names
+`servicenow auth login --profile work --credential-store dpapi` to store it
+instead, or deleting it from `config.toml` by hand to keep the stored one.
+
 A profile that cannot be moved automatically, because it records no instance,
 username (basic) or client ID (OAuth), keeps the plaintext. A command signs
 in with it only when the environment or a flag supplies the missing instance
