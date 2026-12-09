@@ -251,11 +251,15 @@ commands sign in with, which `SERVICENOW_AUTH_TYPE` can override, and never
 advise deleting one that method or the saved one reads. A profile in the
 DPAPI store refuses an override to a method its stored sign-in was not made
 for and reads no field under one, so for it they follow the saved method, as
-`forget-plaintext` does. When the override selects
-the method of the stored sign-in but the config saves another, `auth verify`
-and `auth forget-plaintext`, which check the saved method, refuse it, so the
-notice reports the mismatch and advises signing in again with
-`servicenow auth login --profile work --credential-store dpapi`. On WSL2 and Windows
+`forget-plaintext` does. `auth verify` and
+`auth forget-plaintext` check the saved instance, method, username and client
+ID against the ones the stored sign-in was made for, and refuse them when they
+differ, with an error that says what is wrong with them;
+`auth migrate`, in either output format, then reports that error instead of
+advising the cleanup. When the environment overrides such a saved setting and
+plaintext remains, the notice says the settings differ and advises
+`servicenow auth verify --profile work` for the details; with no plaintext left it
+prints nothing. On WSL2 and Windows
 the first credential load of a legacy `file` profile migrates it automatically. A
 profile saved with `--credential-store plaintext` keeps its plaintext by
 choice, so `auth migrate` leaves it alone; move it with

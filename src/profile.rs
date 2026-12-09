@@ -1167,6 +1167,7 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
         .section(profile)
         .ok_or_else(|| ApiError::NotFound(format!("config profile '{profile}'")))?
         .trimmed();
+    check_saved(profile, &section, &record)?;
     let auth_type = auth_type_of(&section)?;
     if holds_newer_plaintext(&section, auth_type, &stored) {
         return Err(ApiError::InvalidInput(format!(
@@ -1373,40 +1374,41 @@ pub fn legacy_plaintext_notice(
 /// when none does. `forget-plaintext` clears what `clear_superseded` clears
 /// and keeps the legacy fields this sign-in does not use, so those are named
 /// apart. A plaintext secret the store lacks is one `forget-plaintext`
-/// refuses to remove, so the notice leads to storing it instead. A saved
-/// method that `stored` does not match, which `SERVICENOW_AUTH_TYPE` can
-/// override, fails `verify` and `forget-plaintext` whatever plaintext
-/// remains, so the notice names that mismatch and the sign-in that ends it.
+/// refuses to remove, so the notice leads to storing it instead. Saved
+/// settings the `record` was not made for, which the environment can
+/// override, fail `verify` and `forget-plaintext`, so while plaintext remains
+/// the notice leads to `verify`, whose error says what is wrong with them.
 pub(crate) fn dpapi_plaintext_notice(
     profile: &str,
     section: &ProfileConfig,
     file: &RawConfig,
+    record: &Enrollment,
     auth_type: AuthType,
     stored: &StoredCredential,
 ) -> Option<String> {
-    // `auth_type` is the method `SERVICENOW_AUTH_TYPE` can select. `verify`
-    // and `forget-plaintext` check the saved one, which no cleanup satisfies
-    // while it differs from the stored sign-in.
-    if let Ok(saved) = auth_type_of(section)
-        && saved.as_str() != kind_of(stored)
-    {
-        return Some(format!(
-            "profile {profile} is in the DPAPI store with a {} sign-in, but its config saves the {} method, which `auth verify` and `auth forget-plaintext` check; run `{} --credential-store dpapi` to sign in with it",
-            kind_of(stored),
-            saved.as_str(),
-            login_command(profile)
-        ));
-    }
+    // Read as `verify` and `forget-plaintext` read them.
+    let section = &section.trimmed();
     let config = config_path();
-    if holds_newer_plaintext(section, auth_type, stored) {
-        return Some(newer_plaintext_notice(profile, section, auth_type, &config));
-    }
+    let newer = holds_newer_plaintext(section, auth_type, stored);
     let (in_file, unused) = section.clone().clear_superseded(auth_type);
-    let copies: Vec<_> = locations(profile, file)
+    let paths: Vec<_> = locations(profile, file)
         .into_iter()
         .filter(|path| in_file || *path != config)
         .collect();
-    remaining_plaintext_notice(profile, &Copies::of(profile, &copies), &config, &unused)
+    let copies = Copies::of(profile, &paths);
+    // A newer plaintext is in the config file, which is among the held copies.
+    let held = !copies.held.is_empty() || !unused.is_empty();
+    if (held || !copies.is_empty()) && check_saved(profile, section, record).is_err() {
+        return Some(format!(
+            "profile {profile} is in the DPAPI store and plaintext {} for it, but its saved settings differ from the ones its stored sign-in was made for; run `servicenow auth verify {}` for the details",
+            if held { "remains" } else { "may remain" },
+            profile_option(profile)
+        ));
+    }
+    if newer {
+        return Some(newer_plaintext_notice(profile, section, auth_type, &config));
+    }
+    remaining_plaintext_notice(profile, &copies, &config, &unused)
 }
 
 /// The notice for a profile in the DPAPI store, signing in as `auth_type`
@@ -1643,6 +1645,37 @@ fn cleanup_steps(profile: &str) -> String {
     )
 }
 
+/// The instance `profile` saves in its `section`. A stored sign-in is bound
+/// to the profile's own instance, so one that records none has nothing to
+/// check it against.
+fn saved_instance(profile: &str, section: &ProfileConfig) -> Result<String, ApiError> {
+    match &section.instance {
+        Some(instance) => Ok(instance.clone()),
+        None => Err(ApiError::InvalidInput(format!(
+            "profile {profile} records no instance; run `{}` to sign in",
+            sign_in_command(profile, section, section.credential_store.as_deref())?
+        ))),
+    }
+}
+
+/// Refuses the settings `profile` saves in its `section` unless they are the
+/// ones the stored sign-in its `record` addresses was made for, as `verify`
+/// does before it reads the stored sign-in: the commands without an
+/// environment override sign in with them.
+fn check_saved(
+    profile: &str,
+    section: &ProfileConfig,
+    record: &Enrollment,
+) -> Result<(), ApiError> {
+    record.check_effective(
+        profile,
+        &saved_instance(profile, section)?,
+        auth_type_of(section)?,
+        section.username.as_deref(),
+        section.client_id.as_deref(),
+    )
+}
+
 /// Reads the profile's own stored credential, ignoring environment secrets,
 /// overrides and legacy fields, and checks it parses, has the profile's kind
 /// and belongs to the recorded binding.
@@ -1654,19 +1687,15 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
         .section(profile)
         .ok_or_else(|| ApiError::NotFound(format!("config profile '{profile}'")))?
         .trimmed();
-    // A stored sign-in is bound to the profile's own instance, so one that
-    // records none has nothing to verify against.
-    let Some(instance) = section.instance.clone() else {
-        return Err(ApiError::InvalidInput(format!(
-            "profile {profile} records no instance; run `{}` to sign in",
-            sign_in_command(profile, &section, section.credential_store.as_deref())?
-        )));
-    };
+    let instance = saved_instance(profile, &section)?;
     let auth_type = auth_type_of(&section)?;
     let username = section.username.clone();
     let client_id = section.client_id.clone();
     let state = pair.records.state(profile);
-    let enrolled = matches!(state, RecordState::Valid(_));
+    let enrollment = match &state {
+        RecordState::Valid(record) => Some(record.clone()),
+        RecordState::Absent | RecordState::Unreadable(_) => None,
+    };
     let (credential, backend) = match state {
         RecordState::Valid(record) => {
             let (credential, _, _) = read_enrolled(
@@ -1712,8 +1741,15 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
     }
     // As for any command that authenticates: plaintext the user never chose,
     // read from the `file` marker or left over beside the DPAPI store.
-    let plaintext_notice = if enrolled {
-        dpapi_plaintext_notice(profile, &section, &pair.file, auth_type, &credential)
+    let plaintext_notice = if let Some(record) = &enrollment {
+        dpapi_plaintext_notice(
+            profile,
+            &section,
+            &pair.file,
+            record,
+            auth_type,
+            &credential,
+        )
     } else if backend == "config-file" && section.credential_store.as_deref() == Some("file") {
         Some(legacy_plaintext_notice(
             profile,
@@ -1726,8 +1762,9 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
     } else {
         None
     };
-    let newer_plaintext = (enrolled && holds_newer_plaintext(&section, auth_type, &credential))
-        .then(|| newer_plaintext_steps(profile, &section, auth_type, &config_path()));
+    let newer_plaintext = (enrollment.is_some()
+        && holds_newer_plaintext(&section, auth_type, &credential))
+    .then(|| newer_plaintext_steps(profile, &section, auth_type, &config_path()));
     Ok(Verified {
         profile: profile.into(),
         backend,

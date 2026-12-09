@@ -4107,11 +4107,27 @@ async fn the_orphaned_record_advice_removes_the_record_as_printed() {
     assert!(!rig.records().contains(&other), "{}", rig.records());
 }
 
+/// Asserts that `text`, a command's stderr, holds the notice for a profile
+/// whose saved settings the stored sign-in was not made for, which leads to
+/// `auth verify` and names no sign-in or cleanup of its own.
+fn assert_leads_to_verify(rig: &Rig, text: &str) {
+    assert!(
+        text.contains(&format!(
+            "profile {p} is in the DPAPI store and plaintext remains for it, but its saved settings differ from the ones its stored sign-in was made for; run `servicenow auth verify --profile {p}` for the details",
+            p = rig.profile
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("auth login"), "{text}");
+    assert!(!text.contains("forget-plaintext"), "{text}");
+    assert!(!text.contains("by hand"), "{text}");
+}
+
 /// A config edited to save another method than the stored sign-in, read
 /// with `SERVICENOW_AUTH_TYPE` selecting the stored one: `verify` and
-/// `forget-plaintext` check the saved method, so the notice reports the
-/// mismatch and how to end it, never a field to delete or a cleanup that
-/// cannot succeed.
+/// `forget-plaintext` check the saved method, so the notice leads to
+/// `verify`, whose error names the stored sign-in, never to a field to delete
+/// or a cleanup that cannot succeed.
 #[tokio::test]
 async fn the_notice_reports_a_saved_method_the_stored_sign_in_does_not_match() {
     let rig = Rig::new();
@@ -4134,15 +4150,14 @@ async fn the_notice_reports_a_saved_method_the_stored_sign_in_does_not_match() {
         "",
         &[("SERVICENOW_AUTH_TYPE", "basic")],
     );
-    let text = stderr(&out);
+    assert_leads_to_verify(&rig, &stderr(&out));
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(!verify.status.success(), "{}", message(&verify));
     assert!(
-        text.contains(&format!(
-            "profile {p} is in the DPAPI store with a basic sign-in, but its config saves the bearer method, which `auth verify` and `auth forget-plaintext` check; run `servicenow auth login --profile {p} --credential-store dpapi` to sign in with it",
-            p = rig.profile
-        )),
-        "{text}"
+        message(&verify).contains(&format!("the saved sign-in for {} is for", rig.profile)),
+        "{}",
+        message(&verify)
     );
-    assert!(!text.contains("by hand"), "{text}");
 
     let login = rig.run(
         &[
@@ -4204,4 +4219,308 @@ async fn offline_doctor_text_names_the_plaintext_that_remains() {
         "{text}"
     );
     assert!(!stderr(&doctor).contains("warning:"), "{}", stderr(&doctor));
+}
+
+/// `forget-plaintext` checks the saved settings against the ones the stored
+/// sign-in was made for, as `auth verify` does, and refuses to rewrite the
+/// config when they differ.
+#[tokio::test]
+async fn forget_plaintext_refuses_saved_settings_the_stored_sign_in_was_not_made_for() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let edited = rig
+        .config()
+        .replacen("auth_type = \"basic\"\n", "auth_type = \"bearer\"\n", 1);
+    assert!(edited.contains("\"bearer\""), "{edited}");
+    std::fs::write(rig.config_path(), &edited).unwrap();
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(!verify.status.success(), "{}", message(&verify));
+    let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(!forgotten.status.success(), "{}", message(&forgotten));
+    assert_eq!(message(&forgotten), message(&verify));
+    assert_eq!(rig.config(), edited, "the config is left as it was");
+}
+
+/// The notice of a command whose environment overrides a saved setting the
+/// stored sign-in was not made for leads to `auth verify`, whose error names
+/// the stored sign-in, and `auth migrate` reports that error in either format
+/// instead of advising the cleanup.
+#[tokio::test]
+async fn the_notice_reports_any_saved_setting_the_stored_sign_in_was_not_made_for() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let edited = rig
+        .config()
+        .replacen("username = \"alice\"\n", "username = \"bob\"\n", 1);
+    assert!(edited.contains("\"bob\""), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let env = [("SERVICENOW_USERNAME", "alice")];
+
+    let out = rig.run_with(&["incident", "list", "--profile", &rig.profile], "", &env);
+    assert_leads_to_verify(&rig, &stderr(&out));
+    let refusal = format!("the saved sign-in for {} is for", rig.profile);
+    let verify = rig.run_with(&["auth", "verify", "--profile", &rig.profile], "", &env);
+    assert!(!verify.status.success(), "{}", message(&verify));
+    assert!(message(&verify).contains(&refusal), "{}", message(&verify));
+    for format in ["text", "json"] {
+        let migrate = rig.run_with(
+            &["auth", "migrate", "--profile", &rig.profile, "-o", format],
+            "",
+            &env,
+        );
+        let verify = rig.run_with(
+            &["auth", "verify", "--profile", &rig.profile, "-o", format],
+            "",
+            &env,
+        );
+        assert!(!migrate.status.success(), "{format}: {}", message(&migrate));
+        assert_eq!(message(&migrate), message(&verify), "{format}");
+        assert!(
+            stdout(&migrate).is_empty(),
+            "{format}: {}",
+            stdout(&migrate)
+        );
+    }
+
+    let login = rig.run(
+        &[
+            "auth",
+            "login",
+            "--profile",
+            &rig.profile,
+            "--credential-store",
+            "dpapi",
+            "--secret-stdin",
+        ],
+        "fixture-bob-password\n",
+    );
+    assert!(login.status.success(), "{}", message(&login));
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    assert_eq!(
+        json(&verify)["credentialStore"],
+        "wsl-dpapi",
+        "{}",
+        stdout(&verify)
+    );
+    assert!(
+        !stderr(&verify).contains("DPAPI store"),
+        "{}",
+        stderr(&verify)
+    );
+}
+
+/// A plaintext password changed after migration would lead to storing it
+/// with the saved settings, but while those differ from the ones the stored
+/// sign-in was made for, the notice leads to `auth verify` first.
+#[tokio::test]
+async fn the_notice_for_a_changed_password_leads_to_verify_on_a_saved_setting_mismatch() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let edited = rig
+        .config()
+        .replace(SECRET, "fixture-newer-password")
+        .replacen("username = \"alice\"\n", "username = \"bob\"\n", 1);
+    assert!(edited.contains("fixture-newer-password"), "{edited}");
+    assert!(edited.contains("\"bob\""), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+
+    let out = rig.run_with(
+        &["incident", "list", "--profile", &rig.profile],
+        "",
+        &[("SERVICENOW_USERNAME", "alice")],
+    );
+    assert_leads_to_verify(&rig, &stderr(&out));
+}
+
+/// With no plaintext left there is nothing to clean up, so a command whose
+/// environment overrides a saved setting the stored sign-in was not made for
+/// prints no notice: the sign-in it uses is the one in use, not a fault.
+#[tokio::test]
+async fn the_notice_is_silent_on_a_saved_setting_mismatch_without_plaintext() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forgotten.status.success(), "{}", message(&forgotten));
+    let edited = rig
+        .config()
+        .replacen("username = \"alice\"\n", "username = \"carol\"\n", 1);
+    assert!(edited.contains("\"carol\""), "{edited}");
+    std::fs::write(rig.config_path(), &edited).unwrap();
+    let env = [("SERVICENOW_USERNAME", "alice")];
+
+    let out = rig.run_with(&["incident", "list", "--profile", &rig.profile], "", &env);
+    assert!(!stderr(&out).contains("DPAPI store"), "{}", stderr(&out));
+    // A staged copy that cannot be parsed only may hold plaintext.
+    let staged = rig.config_dir().join("config.toml.0123456789abcdef.tmp");
+    std::fs::write(&staged, "[").unwrap();
+    let out = rig.run_with(&["incident", "list", "--profile", &rig.profile], "", &env);
+    let text = stderr(&out);
+    assert!(
+        text.contains(&format!(
+            "profile {} is in the DPAPI store and plaintext may remain for it,",
+            rig.profile
+        )),
+        "{text}"
+    );
+    std::fs::remove_file(&staged).unwrap();
+    // The same run with plaintext left again prints the notice.
+    std::fs::write(
+        rig.config_path(),
+        edited.replacen(
+            "username = \"carol\"\n",
+            "username = \"carol\"\ntoken = \"fixture-unused-token\"\n",
+            1,
+        ),
+    )
+    .unwrap();
+    let out = rig.run_with(&["incident", "list", "--profile", &rig.profile], "", &env);
+    assert_leads_to_verify(&rig, &stderr(&out));
+}
+
+#[tokio::test]
+async fn the_notice_compares_the_saved_settings_as_verify_reads_them() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let padded = rig
+        .config()
+        .replacen("username = \"alice\"\n", "username = \" alice \"\n", 1);
+    assert!(padded.contains("\" alice \""), "{padded}");
+    std::fs::write(rig.config_path(), padded).unwrap();
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+
+    let out = rig.run(&["incident", "list", "--profile", &rig.profile], "");
+    let text = stderr(&out);
+    assert!(
+        text.contains(&format!(
+            "run `servicenow auth verify --profile {}`",
+            rig.profile
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("saved settings differ"), "{text}");
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let forget = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forget.status.success(), "{}", message(&forget));
+    let after = rig.run(&["incident", "list", "--profile", &rig.profile], "");
+    assert!(
+        !stderr(&after).contains("DPAPI store"),
+        "{}",
+        stderr(&after)
+    );
+}
+
+/// A saved method `auth login` does not know fails `verify`, so the notice
+/// leads there, and its error names the method.
+#[tokio::test]
+async fn the_notice_leads_to_verify_when_the_saved_method_cannot_be_read() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let edited = rig
+        .config()
+        .replacen("auth_type = \"basic\"\n", "auth_type = \"basci\"\n", 1);
+    assert!(edited.contains("\"basci\""), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+
+    let out = rig.run_with(
+        &["incident", "list", "--profile", &rig.profile],
+        "",
+        &[("SERVICENOW_AUTH_TYPE", "basic")],
+    );
+    assert_leads_to_verify(&rig, &stderr(&out));
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(!verify.status.success(), "{}", message(&verify));
+    assert!(message(&verify).contains("basci"), "{}", message(&verify));
+}
+
+/// A saved instance that is not an origin fails `verify` whatever instance
+/// the environment selects, so the notice leads there instead of to a sign-in
+/// that would reject the saved instance.
+#[tokio::test]
+async fn the_notice_leads_to_verify_when_the_saved_instance_is_invalid() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let saved = format!("instance = \"{}\"\n", server.uri());
+    let edited =
+        rig.config()
+            .replacen(&saved, &format!("instance = \"{}/now\"\n", server.uri()), 1);
+    assert!(!edited.contains(&saved), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let uri = server.uri();
+    let env = [("SERVICENOW_INSTANCE", uri.as_str())];
+
+    let out = rig.run_with(&["incident", "list", "--profile", &rig.profile], "", &env);
+    assert_leads_to_verify(&rig, &stderr(&out));
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(!verify.status.success(), "{}", message(&verify));
+    assert!(
+        message(&verify).contains("must be an HTTP(S) origin"),
+        "{}",
+        message(&verify)
+    );
+}
+
+/// A profile that saves no instance fails `verify`, so the notice of a
+/// command that takes its instance from the environment leads there, and
+/// `auth migrate` reports that error instead of advising the cleanup.
+#[tokio::test]
+async fn the_notice_leads_to_verify_when_no_instance_is_saved() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let saved = format!("instance = \"{}\"\n", server.uri());
+    let edited = rig.config().replacen(&saved, "", 1);
+    assert!(!edited.contains(&saved), "{edited}");
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let uri = server.uri();
+    let env = [("SERVICENOW_INSTANCE", uri.as_str())];
+
+    let out = rig.run_with(&["incident", "list", "--profile", &rig.profile], "", &env);
+    assert_leads_to_verify(&rig, &stderr(&out));
+    let verify = rig.run_with(&["auth", "verify", "--profile", &rig.profile], "", &env);
+    assert!(!verify.status.success(), "{}", message(&verify));
+    assert!(
+        message(&verify).contains("records no instance"),
+        "{}",
+        message(&verify)
+    );
+    for format in ["text", "json"] {
+        let migrate = rig.run_with(
+            &["auth", "migrate", "--profile", &rig.profile, "-o", format],
+            "",
+            &env,
+        );
+        let verify = rig.run_with(
+            &["auth", "verify", "--profile", &rig.profile, "-o", format],
+            "",
+            &env,
+        );
+        assert!(!migrate.status.success(), "{format}: {}", message(&migrate));
+        assert_eq!(message(&migrate), message(&verify), "{format}");
+    }
 }

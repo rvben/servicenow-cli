@@ -633,15 +633,21 @@ impl Config {
                             dpapi_platform,
                         ))
                     }
-                    Source::Dpapi { .. } => crate::profile::dpapi_plaintext_notice(
-                        &profile_name,
-                        &file_profile,
-                        &pair.file,
-                        auth_type,
-                        stored_credential
-                            .as_ref()
-                            .expect("a DPAPI source carries the credential it read"),
-                    ),
+                    Source::Dpapi { .. } => {
+                        let RecordState::Valid(enrolled) = &record else {
+                            unreachable!("a DPAPI source is read through a valid record")
+                        };
+                        crate::profile::dpapi_plaintext_notice(
+                            &profile_name,
+                            &file_profile,
+                            &pair.file,
+                            enrolled,
+                            auth_type,
+                            stored_credential
+                                .as_ref()
+                                .expect("a DPAPI source carries the credential it read"),
+                        )
+                    }
                     Source::None | Source::Environment | Source::Keyring => None,
                 }
             } else {
