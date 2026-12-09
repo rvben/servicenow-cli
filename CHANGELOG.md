@@ -2,6 +2,12 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [0.6.10](https://github.com/rvben/servicenow-cli/compare/v0.6.9...v0.6.10) - 2026-12-09
+
+### Fixed
+
+- keep leftover config copies that hold a secret the config lacks ([a27ff70](https://github.com/rvben/servicenow-cli/commit/a27ff702b6e52e149feee50767938b970fecbef8))
+
 ## [0.6.9](https://github.com/rvben/servicenow-cli/compare/v0.6.8...v0.6.9) - 2026-12-09
 
 ### Added
