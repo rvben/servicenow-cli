@@ -1080,7 +1080,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             };
             let retired = profile::retire(&profile, Retire::Logout)?;
             let removed = retired.removed;
-            report_remaining(&profile, &retired.remaining);
+            report_remaining(&profile, &retired.copies);
             let value = serde_json::json!({
                 "profile": profile,
                 "loggedOut": removed,
@@ -1206,23 +1206,14 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             // `confirmed` says whether this run's write is on disk, so it is
             // null when nothing was written.
             let (migrated, confirmed, enrolled, remaining) = match outcome {
-                profile::Migrated::Done { remaining } => {
-                    eprintln!(
-                        "{}",
-                        profile::migration_advice(
-                            &profile,
-                            &profile::Copies::of(&profile, &remaining)
-                        )
-                    );
+                profile::Migrated::Done { remaining, copies } => {
+                    eprintln!("{}", profile::migration_advice(&profile, &copies));
                     (true, Some(true), true, remaining)
                 }
-                profile::Migrated::NotConfirmed { remaining } => {
+                profile::Migrated::NotConfirmed { remaining, copies } => {
                     eprintln!(
                         "{}",
-                        profile::unconfirmed_migration_advice(
-                            &profile,
-                            &profile::Copies::of(&profile, &remaining)
-                        )
+                        profile::unconfirmed_migration_advice(&profile, &copies)
                     );
                     (true, Some(false), true, remaining)
                 }
@@ -1265,26 +1256,42 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 let (copies, unused) = profile::remaining_plaintext(&profile, &remaining)?;
                 if let Some(steps) = newer {
                     outln!("Profile {profile} has no credential left to move, but {steps}.");
-                } else if copies.is_empty() {
-                    // Only legacy fields the sign-in does not use remain,
-                    // which `forget-plaintext` keeps.
-                    outln!(
-                        "Profile {profile} has no credential to move, but {}.",
-                        profile::unused_fields_advice(&config_path(), &unused)
-                    );
-                } else if enrolled {
-                    outln!(
-                        "Profile {profile} has no credential left to move, but a plaintext copy {copies}; run `servicenow auth verify {option}`, then `servicenow auth forget-plaintext {option}`.",
-                        option = profile::profile_option(&profile)
-                    );
                 } else {
-                    // Without an enrollment record `forget-plaintext` refuses,
-                    // so the copy goes once the profile is enrolled.
-                    outln!(
-                        "Profile {profile} has no credential left to move, but a plaintext copy {copies}, and the profile is not enrolled in the DPAPI store; run {}, then `servicenow auth forget-plaintext {}`.",
-                        profile::dpapi_login_advice(&profile),
-                        profile::profile_option(&profile)
-                    );
+                    let mut steps = Vec::new();
+                    if copies.removable() && enrolled {
+                        steps.push(format!(
+                            "{}; {}",
+                            copies.describe("a plaintext copy"),
+                            copies.cleanup_steps(&profile)
+                        ));
+                    } else if copies.removable() {
+                        // Without an enrollment record `forget-plaintext`
+                        // refuses, so the copy goes once the profile is
+                        // enrolled.
+                        steps.push(format!(
+                            "{}, and the profile is not enrolled in the DPAPI store; run {}",
+                            copies.describe("a plaintext copy"),
+                            copies.cleanup_commands(
+                                &profile,
+                                Some(&profile::dpapi_login_advice(&profile))
+                            )
+                        ));
+                    }
+                    // Legacy fields the sign-in does not use stay in the
+                    // config file, which `forget-plaintext` keeps.
+                    if !unused.is_empty() {
+                        steps.push(profile::unused_fields_advice(&config_path(), &unused));
+                    }
+                    steps.extend(copies.by_hand());
+                    if steps.is_empty() {
+                        outln!("Profile {profile} has no plaintext credential to move.");
+                    } else {
+                        outln!(
+                            "Profile {profile} has no credential {}to move, but {}.",
+                            if copies.removable() { "left " } else { "" },
+                            steps.join("; ")
+                        );
+                    }
                 }
             }
             return Ok(());
@@ -1300,10 +1307,19 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                     "plaintextLocations": forgotten.remaining,
                     "confirmed": forgotten.confirmed,
                 }));
-            } else if forgotten.removed {
-                outln!("Removed the plaintext credential of profile {profile}.");
             } else {
-                outln!("Profile {profile} had no plaintext credential to remove.");
+                // What the cleanup left is named again, so the summary does
+                // not read as if no plaintext remained.
+                let left = if forgotten.copies.is_empty() {
+                    String::new()
+                } else {
+                    format!(", but {}", forgotten.copies.summary())
+                };
+                if forgotten.removed {
+                    outln!("Removed the plaintext credential of profile {profile}{left}.");
+                } else {
+                    outln!("Profile {profile} had no plaintext credential to remove{left}.");
+                }
             }
             return Ok(());
         }
@@ -1342,7 +1358,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 "profile removal cancelled; use --yes for non-interactive removal",
             )?;
             let retired = profile::retire(&name, Retire::Remove)?;
-            report_remaining(&name, &retired.remaining);
+            report_remaining(&name, &retired.copies);
             if output.json {
                 output.value(&serde_json::json!({
                     "removed": true,
@@ -2427,15 +2443,18 @@ fn stored_in(target: Target) -> (&'static str, &'static str) {
     }
 }
 
-/// Tells the user which plaintext copies of a credential remain on disk.
-fn report_remaining(profile: &str, remaining: &[std::path::PathBuf]) {
-    if remaining.is_empty() {
-        return;
+/// Tells the user which plaintext of a profile remains on disk after a
+/// cleanup: copies of the credential, and plaintext to delete by hand.
+fn report_remaining(profile: &str, remaining: &profile::Copies) {
+    if remaining.removable() {
+        eprintln!(
+            "warning: {}",
+            remaining.describe(&format!("a plaintext copy of the credential for {profile}"))
+        );
     }
-    eprintln!(
-        "warning: a plaintext copy of the credential for {profile} {}",
-        profile::Copies::of(profile, remaining)
-    );
+    if let Some(steps) = remaining.by_hand() {
+        eprintln!("warning: {steps}");
+    }
 }
 
 fn required_prompt(value: Option<String>, prompt: &str) -> Result<String, ApiError> {
@@ -2548,15 +2567,18 @@ fn print_storage_notes(storage: &serde_json::Value, profile: &str) {
         // Split as `forget-plaintext` treats them: copies known to hold the
         // credential, places that may hold one, and legacy fields it keeps.
         let (copies, unused) = profile::remaining_plaintext(profile, &places)
-            .unwrap_or_else(|_| (profile::Copies::of(profile, &places), Vec::new()));
-        if !copies.is_empty() {
-            outln!("A plaintext copy of the credential {copies}.");
+            .unwrap_or_else(|_| (profile::Copies::unsorted(&places), Vec::new()));
+        if copies.removable() {
+            outln!("{}.", copies.describe("A plaintext copy of the credential"));
         }
         if !unused.is_empty() {
             outln!(
                 "{}.",
                 profile::unused_fields_advice(&config_path(), &unused)
             );
+        }
+        if let Some(steps) = copies.by_hand() {
+            outln!("{steps}.");
         }
     }
     if let Some(path) = storage["keptBrowserProfile"].as_str() {

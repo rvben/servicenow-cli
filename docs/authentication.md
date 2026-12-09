@@ -231,16 +231,43 @@ run's record write is on disk, or `null` when it wrote nothing. When it is
 `false`, running `auth migrate` again changes nothing; run `auth verify` and
 `auth forget-plaintext` as above, which also reports `confirmed` for its
 config rewrite; when that is `false`, run `auth forget-plaintext` again to
-confirm it. A copy left behind by an interrupted earlier write of a profile
-that is not enrolled in the DPAPI store stays until you enroll the profile with
-`servicenow auth login --profile work --credential-store dpapi` and then run
-`auth forget-plaintext`. When the config directory cannot be listed, such
-copies cannot be ruled out, so the directory itself is reported as a place a
-copy may remain, with the advice to make it readable: `forget-plaintext` finds
-and removes the copies in it only once its permissions let the tool list it. If you changed the
+confirm it. Copies left behind by an interrupted earlier write are listed in
+`plaintextLocations` whenever they hold a secret of the profile or cannot be
+read or parsed: a write cut off partway can leave a secret before the point
+where the copy stops parsing. When the config directory cannot be listed, such copies cannot be ruled
+out, so the directory itself is reported as a place a copy may remain, with the
+advice to make it readable: `forget-plaintext` finds and removes the copies in
+it only once its permissions let the tool list it. `auth status`,
+`auth migrate` and `auth verify` list every copy, calling one that holds only
+a field the sign-in does not use "other plaintext", and point to
+`forget-plaintext` for the cleanup; a leftover copy they cannot read or parse
+is named instead with the advice to inspect it and delete it by hand, since
+no command deletes it. A staged copy
+(`config.toml.<16 hex digits>.tmp`) is removed by the next config write, such
+as the one `forget-plaintext` makes (its `plaintextRemoved` counts a removed
+staged copy only when that copy held the credential just checked against the
+DPAPI entry, read by the copy's own saved sign-in method), so for a profile that is not enrolled in
+the DPAPI store the advice is to enroll it first with
+`servicenow auth login --profile work --credential-store dpapi`. An older
+leftover copy (a `.tmp` file followed by six letters or digits, written by an
+earlier version) is deleted by `forget-plaintext`, `auth logout` and
+`profile remove` only when each password, bearer token and client secret in it
+is also in the config they just wrote, or is one they remove on purpose: for
+`forget-plaintext`, the profile's credential it checked against the DPAPI
+entry; for `logout` and `remove`, anything in the profile's own section.
+OAuth access and refresh tokens and browser session credentials are not
+among these secrets: the tool rotates them, and signing in again restores
+them, so a deleted leftover may have held an older copy of them, for any
+profile. A leftover is never deleted when it cannot be read or parsed. A leftover these
+commands keep (one holding a secret the config lacks, such as one you have
+since deleted from it, or one the tool cannot read or parse) is named with the
+advice to inspect it and delete it by hand, in the warnings and summary of the
+command that kept it. If you changed the
 password, bearer token or client secret in the config after migrating, the
 plaintext is the newer secret: `forget-plaintext` keeps it and asks you to
-store it with `servicenow auth login --profile work --credential-store dpapi`. A `password`
+store it with `servicenow auth login --profile work --credential-store dpapi`,
+and the advice lists the other copies, which the cleanup removes once that is
+settled. A `password`
 or `token` field that the profile's sign-in method does not use (a `token` on a
 basic profile, say) was never compared with the DPAPI entry, so
 `forget-plaintext` leaves it in the config, lists it among the remaining

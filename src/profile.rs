@@ -822,8 +822,10 @@ pub enum Retire {
 pub struct Retired {
     /// Whether a stored credential, record or profile was removed.
     pub removed: bool,
-    /// Plaintext copies of the profile's credential that remain.
+    /// Plaintext of the profile that remains.
     pub remaining: Vec<PathBuf>,
+    /// `remaining`, sorted for the warning that names it.
+    pub copies: Copies,
 }
 
 /// Logs a profile out, or removes it, together with its stored credential.
@@ -927,23 +929,28 @@ pub fn retire(profile: &str, how: Retire) -> Result<Retired, ApiError> {
     } else {
         warn_unconfirmed(commit);
     }
-    removed |= remove_leftovers(profile);
+    removed |= remove_leftovers(profile, &Discard::Section, &file);
     // A retirement that skipped the config write still clears old staged
     // copies; one that could not be removed is reported below.
     let _ = dpapi_store::durable::remove_stale_staged(&config_path());
     let remaining = locations(profile, &file);
-    Ok(Retired { removed, remaining })
+    let copies = sort_copies(profile, &remaining, &file, false, Cleanup::Done);
+    Ok(Retired {
+        removed,
+        remaining,
+        copies,
+    })
 }
 
 // ---------------------------------------------------------------------------
 // Plaintext copies
 // ---------------------------------------------------------------------------
 
-/// Every place a plaintext copy of the profile's credential may remain: the
-/// config file while it holds one, staged copies of it that may hold one,
-/// and leftover temporary files that parse as a configuration holding one;
-/// or, when the config directory cannot be listed, that directory, where
-/// such copies cannot be ruled out.
+/// Every place plaintext of the profile may remain: the config file while
+/// its section holds any, staged copies of it that may hold some, and
+/// leftover temporary files that hold some or cannot be read; or, when the
+/// config directory cannot be listed, that directory, where such copies
+/// cannot be ruled out. [`Copies`] sorts them by what clears them.
 pub(crate) fn locations(profile: &str, file: &RawConfig) -> Vec<PathBuf> {
     let path = config_path();
     let mut found = Vec::new();
@@ -965,6 +972,43 @@ pub(crate) fn locations(profile: &str, file: &RawConfig) -> Vec<PathBuf> {
     found
 }
 
+/// The sign-in methods whose legacy field holds the profile's credential,
+/// read from its `section`: the saved method, and without an enrollment
+/// record also the one `SERVICENOW_AUTH_TYPE` makes the commands use, as
+/// [`remaining_plaintext`] reads the config file. `None` when there is no
+/// section or a method that decides cannot be read, where every legacy
+/// field counts.
+fn credential_methods(section: Option<&ProfileConfig>, recorded: bool) -> Option<Vec<AuthType>> {
+    let section = section?.trimmed();
+    let saved = auth_type_of(&section).ok()?;
+    if recorded {
+        return Some(vec![saved]);
+    }
+    let used = crate::config::effective_auth_type(&section).ok()?;
+    Some(vec![saved, used])
+}
+
+/// Whether a copy's `section` holds the credential: an inline one, or a
+/// legacy field one of `methods` reads (any legacy field, without them). A
+/// legacy field means what the copy's own sign-in reads it as, so it counts
+/// only when that sign-in uses one of `methods`.
+fn holds_credential(section: &ProfileConfig, methods: Option<&[AuthType]>) -> bool {
+    match methods {
+        None => section.holds_plaintext(),
+        Some(methods) => {
+            let section = section.trimmed();
+            let own = [
+                auth_type_of(&section).ok(),
+                crate::config::effective_auth_type(&section).ok(),
+            ];
+            section.credential.is_some()
+                || methods.iter().any(|method| {
+                    own.contains(&Some(*method)) && section.legacy_secret(*method).is_some()
+                })
+        }
+    }
+}
+
 /// Whether a staged copy of the configuration may hold the profile's
 /// plaintext. Its name belongs to this tool's writes, so a copy that cannot
 /// be read or parsed counts as holding it, as does one that is not a regular
@@ -978,6 +1022,37 @@ fn staged_may_hold(copy: &Path, profile: &str) -> bool {
         Ok(None) => true,
         Err(error) => error.kind() != std::io::ErrorKind::NotFound,
     }
+}
+
+/// Whether a copy of the configuration is known to hold a copy of the
+/// `stored` credential of a sign-in as `auth_type`: it parses, and its
+/// section for the profile holds, inline or in the legacy field its own
+/// saved method reads (never an override from the environment), a
+/// credential the stored one supersedes (see [`superseded_by`]): one of
+/// the same kind, with the same password, bearer token or OAuth client
+/// secret.
+fn holds_stored_at(
+    copy: &Path,
+    profile: &str,
+    auth_type: AuthType,
+    stored: &StoredCredential,
+) -> bool {
+    let copy_of = |plain: &StoredCredential| superseded_by(plain, stored);
+    read_regular(copy)
+        .ok()
+        .flatten()
+        .and_then(|content| toml::from_str::<RawConfig>(&content).ok())
+        .is_some_and(|raw| {
+            raw.section(profile).is_some_and(|section| {
+                let section = section.trimmed();
+                section.credential.as_ref().is_some_and(copy_of)
+                    || auth_type_of(&section).is_ok_and(|own| own == auth_type)
+                        && section
+                            .legacy_secret(auth_type)
+                            .and_then(|secret| legacy_credential(auth_type, secret))
+                            .is_some_and(|plain| copy_of(&plain))
+            })
+        })
 }
 
 /// The content of `path` when it is a regular file, or `None` for anything
@@ -998,22 +1073,17 @@ fn is_named_temp(name: &str) -> bool {
         .is_some_and(|rest| rest.len() == 6 && rest.bytes().all(|b| b.is_ascii_alphanumeric()))
 }
 
-/// Whether `path` reads as a configuration whose section for `profile` holds
-/// plaintext. Only a regular file is read.
-fn holds_plaintext_at(path: &Path, profile: &str) -> bool {
+/// `path` read as a configuration, when it is a regular file that parses.
+fn parse_at(path: &Path) -> Option<RawConfig> {
     read_regular(path)
         .ok()
         .flatten()
         .and_then(|content| toml::from_str::<RawConfig>(&content).ok())
-        .is_some_and(|raw| {
-            raw.section(profile)
-                .is_some_and(ProfileConfig::holds_plaintext)
-        })
 }
 
-/// Temporary files left in the config directory by an interrupted earlier
-/// writer that parse as a configuration holding the profile's plaintext.
-fn leftovers(profile: &str) -> Vec<PathBuf> {
+/// The temporary files an interrupted earlier writer left in the config
+/// directory, which an earlier version wrote there.
+fn named_temps() -> Vec<PathBuf> {
     let path = config_path();
     let Some(dir) = path.parent() else {
         return Vec::new();
@@ -1025,16 +1095,152 @@ fn leftovers(profile: &str) -> Vec<PathBuf> {
         .flatten()
         .filter(|entry| is_named_temp(&entry.file_name().to_string_lossy()))
         .map(|entry| entry.path())
-        .filter(|path| holds_plaintext_at(path, profile))
         .collect()
 }
 
-/// Removes the leftover temporary files holding the profile's plaintext.
-/// Returns whether any was removed; one that could not be removed stays
-/// in the reported locations.
-fn remove_leftovers(profile: &str) -> bool {
+/// Leftover temporary files that parse as a configuration whose section for
+/// the profile holds plaintext, and regular ones that cannot be read or
+/// parsed, which may: an interrupted write can cut a copy off after a
+/// secret. One that is not a regular file is not a copy of the
+/// configuration.
+fn leftovers(profile: &str) -> Vec<PathBuf> {
+    named_temps()
+        .into_iter()
+        .filter(|path| match read_regular(path) {
+            Ok(Some(content)) => toml::from_str::<RawConfig>(&content).map_or(true, |raw| {
+                raw.section(profile)
+                    .is_some_and(ProfileConfig::holds_plaintext)
+            }),
+            Ok(None) => false,
+            Err(error) => {
+                error.kind() != std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+            }
+        })
+        .collect()
+}
+
+/// What a command removes from the profile's section on purpose, so a
+/// leftover copy holding it may go.
+enum Discard<'a> {
+    /// Every secret of the section: `logout` and `profile remove`.
+    Section,
+    /// The plaintext `forget-plaintext` checked against the `stored`
+    /// credential of a sign-in as the method: the inline credential and the
+    /// legacy field the method reads, where the stored one supersedes them.
+    Superseded(AuthType, &'a StoredCredential),
+}
+
+/// The secrets a user sets in `section`, which only they can restore: the
+/// legacy fields, and the password, bearer token or OAuth client secret of
+/// an inline credential. OAuth tokens and session cookies are rotated by the
+/// tool and are not among them. A legacy field reads trimmed, as the
+/// sign-in reads it, and a blank one holds nothing; an inline secret is
+/// used as written, so it is compared as written, and an empty one holds
+/// nothing.
+fn user_secrets(section: &ProfileConfig) -> Vec<String> {
+    let inline = section
+        .credential
+        .as_ref()
+        .and_then(|credential| match credential {
+            StoredCredential::Basic { password } => Some(password.as_str()),
+            StoredCredential::Bearer { access_token } => Some(access_token.as_str()),
+            StoredCredential::OAuth { client_secret, .. } => client_secret.as_deref(),
+            StoredCredential::Browser { .. } => None,
+        });
+    [AuthType::Basic, AuthType::Bearer]
+        .into_iter()
+        .filter_map(|method| section.legacy_secret(method))
+        .chain(
+            inline
+                .filter(|secret| !secret.is_empty())
+                .map(str::to_owned),
+        )
+        .collect()
+}
+
+/// Every section of `raw`.
+fn sections(raw: &RawConfig) -> impl Iterator<Item = &ProfileConfig> {
+    std::iter::once(&raw.default).chain(raw.profiles.values())
+}
+
+/// Whether the leftover copy `raw` holds no secret the user set that would
+/// be lost with it: each is in `kept`, the configuration just written, or
+/// is one the command removes from the profile's section on purpose.
+fn superseded_leftover(
+    raw: &RawConfig,
+    profile: &str,
+    discard: &Discard,
+    kept: &RawConfig,
+) -> bool {
+    let kept: std::collections::HashSet<String> = sections(kept).flat_map(user_secrets).collect();
+    // The profile's section is the one `section` selects: `[default]` for
+    // the default profile, never a `[profiles.default]` beside it.
+    let target = raw.section(profile);
+    sections(raw).all(|section| {
+        let needed = if !target.is_some_and(|target| std::ptr::eq(target, section)) {
+            user_secrets(section)
+        } else {
+            match discard {
+                Discard::Section => Vec::new(),
+                Discard::Superseded(auth_type, stored) => {
+                    let mut rest = section.trimmed();
+                    // A legacy field means what the copy's own method reads
+                    // it as: a `token` saved for a bearer sign-in is a secret
+                    // the user set, even when the profile now uses OAuth.
+                    let legacy = rest
+                        .legacy_secret(*auth_type)
+                        .filter(|_| auth_type_of(&rest).is_ok_and(|own| own == *auth_type))
+                        .and_then(|secret| legacy_credential(*auth_type, secret));
+                    if legacy.is_some_and(|plain| superseded_by(&plain, stored)) {
+                        match auth_type {
+                            AuthType::Basic => rest.password = None,
+                            AuthType::Bearer | AuthType::OAuth => rest.token = None,
+                            AuthType::Browser => {}
+                        }
+                    }
+                    if rest
+                        .credential
+                        .as_ref()
+                        .is_some_and(|plain| superseded_by(plain, stored))
+                    {
+                        rest.credential = None;
+                    }
+                    user_secrets(&rest)
+                }
+            }
+        };
+        needed.iter().all(|secret| kept.contains(secret))
+    })
+}
+
+/// Removes the leftover temporary files holding the profile's plaintext
+/// whose every secret `discard` removes or `kept`, the configuration just
+/// written, holds; a leftover holding another secret is kept and named with
+/// the reason, as is one that could not be removed. One that cannot be read
+/// or parsed is kept without a word here: it stays among the locations, and
+/// the caller names it. Returns whether any was removed.
+fn remove_leftovers(profile: &str, discard: &Discard, kept: &RawConfig) -> bool {
+    let config = config_path();
     let mut removed = false;
-    for path in leftovers(profile) {
+    for path in named_temps() {
+        let Some(raw) = parse_at(&path) else {
+            continue;
+        };
+        if !raw
+            .section(profile)
+            .is_some_and(ProfileConfig::holds_plaintext)
+        {
+            continue;
+        }
+        if !superseded_leftover(&raw, profile, discard, kept) {
+            warn(&format!(
+                "a leftover copy of the configuration, {}, holds a secret that {} does not, so it is kept",
+                one_line(&path),
+                one_line(&config)
+            ));
+            continue;
+        }
         match std::fs::remove_file(&path) {
             Ok(()) => removed = true,
             Err(error) => warn(&format!(
@@ -1130,10 +1336,11 @@ pub struct Forgotten {
     /// Plaintext that remains on disk: copies of the credential, and the
     /// config file while it keeps legacy fields the sign-in does not use.
     pub remaining: Vec<PathBuf>,
-    /// The copies of the credential among `remaining`. The config file no
-    /// longer holds one: what plaintext stays in it are the kept fields
-    /// named in their own warnings.
-    pub copies: Vec<PathBuf>,
+    /// The plaintext among `remaining` outside the config file, sorted for
+    /// the warning and the summary that name it. The config file no longer
+    /// holds a copy of the credential: what plaintext stays in it are the
+    /// kept fields named in their own warnings.
+    pub copies: Copies,
     /// Whether the rewritten config file is confirmed on disk.
     pub confirmed: bool,
 }
@@ -1205,6 +1412,21 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
             login_command(profile)
         )));
     }
+    let config = config_path();
+    // The staged copies known to hold a copy of the stored credential: the
+    // config write prunes them, which removes a copy of it as surely as a
+    // leftover. Any other staged copy is pruned too, but nothing shows it
+    // held one.
+    let staged: Vec<_> = locations(profile, &held.pair.file)
+        .into_iter()
+        .filter(|path| {
+            *path != config
+                && !path
+                    .file_name()
+                    .is_some_and(|name| is_named_temp(&name.to_string_lossy()))
+                && holds_stored_at(path, profile, auth_type, &stored)
+        })
+        .collect();
     let mut file = held.pair.file.clone();
     let section = section_mut(&mut file, profile)?;
     let (in_file, kept) = section.clear_superseded(auth_type);
@@ -1225,16 +1447,20 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
             profile_option(profile)
         ));
     }
-    let in_leftovers = remove_leftovers(profile);
+    let in_leftovers = remove_leftovers(profile, &Discard::Superseded(auth_type, &stored), &file);
     let remaining = locations(profile, &file);
-    let config = config_path();
-    let copies = remaining
+    let pruned = staged.iter().any(|path| {
+        std::fs::symlink_metadata(path)
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    });
+    let outside: Vec<_> = remaining
         .iter()
         .filter(|path| **path != config)
         .cloned()
         .collect();
+    let copies = sort_copies(profile, &outside, &file, true, Cleanup::Done);
     Ok(Forgotten {
-        removed: in_file || in_leftovers,
+        removed: in_file || in_leftovers || pruned,
         remaining,
         copies,
         confirmed: commit == Commit::Confirmed,
@@ -1425,9 +1651,9 @@ pub(crate) fn dpapi_plaintext_notice(
         .into_iter()
         .filter(|path| in_file || *path != config)
         .collect();
-    let copies = Copies::of(profile, &paths);
+    let copies = sort_copies(profile, &paths, file, true, Cleanup::Pending);
     // A newer plaintext is in the config file, which is among the held copies.
-    let held = !copies.held.is_empty() || !unused.is_empty();
+    let held = copies.holds() || !unused.is_empty();
     if (held || !copies.is_empty()) && check_saved(profile, section, record).is_err() {
         return Some(format!(
             "profile {profile} is in the DPAPI store and plaintext {} for it, but its saved settings differ from the ones its stored sign-in was made for; run `servicenow auth verify {}` for the details",
@@ -1436,7 +1662,7 @@ pub(crate) fn dpapi_plaintext_notice(
         ));
     }
     if newer {
-        return Some(newer_plaintext_notice(profile, section, auth_type, &config));
+        return Some(newer_plaintext_notice(profile, section, auth_type, file));
     }
     remaining_plaintext_notice(profile, &copies, &config, &unused)
 }
@@ -1448,59 +1674,86 @@ fn newer_plaintext_notice(
     profile: &str,
     section: &ProfileConfig,
     auth_type: AuthType,
-    config: &Path,
+    file: &RawConfig,
 ) -> String {
     format!(
         "profile {profile} is in the DPAPI store, but {}",
-        newer_plaintext_steps(profile, section, auth_type, config)
+        newer_plaintext_steps(profile, section, auth_type, file)
     )
 }
 
-/// What a plaintext credential in `config` that differs from the stored one
-/// means, and the two ways out of it. The sign-in that stores it keeps the
-/// method `auth_type` and the values `section` saves, as the sign-in a
-/// legacy credential's notice names does.
+/// What a plaintext credential in the config file that differs from the
+/// stored one means, and the two ways out of it, then the other places
+/// plaintext remains, which the cleanup clears once that is settled. The
+/// sign-in that stores it keeps the method `auth_type` and the values
+/// `section` saves, as the sign-in a legacy credential's notice names does.
 fn newer_plaintext_steps(
     profile: &str,
     section: &ProfileConfig,
     auth_type: AuthType,
-    config: &Path,
+    file: &RawConfig,
 ) -> String {
-    format!(
+    let config = config_path();
+    let mut steps = format!(
         "the plaintext credential in {config} differs from the stored one, so `forget-plaintext` keeps it; run `{} --credential-store dpapi` to store it, or delete it from {config} by hand to keep the stored one",
         legacy_login(profile, section, section, auth_type),
-        config = one_line(config)
-    )
+        config = one_line(&config)
+    );
+    let others: Vec<_> = locations(profile, file)
+        .into_iter()
+        .filter(|path| *path != config)
+        .collect();
+    let others = sort_copies(profile, &others, file, true, Cleanup::Pending);
+    if others.removable() {
+        steps.push_str(&format!(
+            "; {}, so after that, {}",
+            others.describe("a plaintext copy of the credential also"),
+            others.cleanup_steps(profile)
+        ));
+    }
+    if let Some(by_hand) = others.by_hand() {
+        steps.push_str(&format!("; {by_hand}"));
+    }
+    steps
 }
 
 /// The notice for a command that authenticated from the DPAPI store while
-/// plaintext remains: copies of the credential `forget-plaintext` removes
-/// (`copies`), and legacy fields in `config` the profile's sign-in does not
-/// use (`unused`), which it keeps, so the user decides whether they still
-/// need them. `None` when neither remains.
+/// plaintext remains: copies of the credential `forget-plaintext` removes,
+/// legacy fields in `config` the profile's sign-in does not use (`unused`),
+/// which it keeps, so the user decides whether they still need them, and the
+/// plaintext it leaves elsewhere, which the user inspects and deletes by hand.
+/// `None` when none remains.
 pub fn remaining_plaintext_notice(
     profile: &str,
     copies: &Copies,
     config: &Path,
     unused: &[&str],
 ) -> Option<String> {
-    let (fields, pronoun) = unused_fields(unused);
-    match (copies.is_empty(), unused.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(format!(
-            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}",
-            cleanup_steps(profile)
-        )),
-        (false, false) => Some(format!(
-            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}, and delete {fields}, from {} by hand if you no longer need {pronoun}",
-            cleanup_steps(profile),
-            one_line(config)
-        )),
-        (true, false) => Some(format!(
-            "profile {profile} is in the DPAPI store, but {}",
-            unused_fields_advice(config, unused)
-        )),
+    let mut steps = Vec::new();
+    if copies.removable() {
+        let mut step = format!(
+            "{}; {}",
+            copies.describe("a plaintext copy of its credential"),
+            copies.cleanup_steps(profile)
+        );
+        if !unused.is_empty() {
+            let (fields, pronoun) = unused_fields(unused);
+            step.push_str(&format!(
+                ", and delete {fields}, from {} by hand if you no longer need {pronoun}",
+                one_line(config)
+            ));
+        }
+        steps.push(step);
+    } else if !unused.is_empty() {
+        steps.push(unused_fields_advice(config, unused));
     }
+    steps.extend(copies.by_hand());
+    (!steps.is_empty()).then(|| {
+        format!(
+            "profile {profile} is in the DPAPI store, but {}",
+            steps.join("; ")
+        )
+    })
 }
 
 /// That `config` still holds the legacy `unused` fields, which `forget-plaintext`
@@ -1547,99 +1800,308 @@ pub fn remaining_plaintext(
     paths: &[PathBuf],
 ) -> Result<(Copies, Vec<&'static str>), ApiError> {
     let pair = load_pair()?;
-    let recorded = !matches!(pair.records.state(profile), RecordState::Absent);
-    let (in_file, unused) = pair
-        .file
-        .section(profile)
-        .map(ProfileConfig::trimmed)
-        .and_then(|section| {
-            let saved = auth_type_of(&section).ok()?;
-            let mut section = section.clone();
-            let (in_saved, unused) = section.clear_superseded(saved);
-            if recorded {
-                return Some((in_saved, unused));
-            }
-            let used = crate::config::effective_auth_type(&section).ok()?;
-            let (in_used, unused) = section.clear_superseded(used);
-            Some((in_saved || in_used, unused))
-        })
-        .unwrap_or((true, Vec::new()));
+    let recorded = recorded(&pair, profile);
+    let section = pair.file.section(profile);
+    let (in_file, unused) = match (section, credential_methods(section, recorded)) {
+        (Some(section), Some(methods)) => {
+            let mut section = section.trimmed();
+            methods
+                .into_iter()
+                .fold((false, Vec::new()), |(held, _), method| {
+                    let (cleared, unused) = section.clear_superseded(method);
+                    (held || cleared, unused)
+                })
+        }
+        _ => (true, Vec::new()),
+    };
     let config = config_path();
     let copies: Vec<_> = paths
         .iter()
         .filter(|path| in_file || **path != config)
         .cloned()
         .collect();
-    Ok((Copies::of(profile, &copies), unused))
+    Ok((
+        sort_copies(profile, &copies, &pair.file, recorded, Cleanup::Pending),
+        unused,
+    ))
 }
 
-/// Plaintext copies of a profile's credential, for a message: those known to
-/// hold it, and those that only may, such as a staged copy that cannot be
-/// read or parsed or is not a regular file, or the config directory when it
-/// cannot be listed (`unlisted`), which hides its copies from the cleanup.
+/// The plaintext of a profile, for a message, sorted by what clears it: the
+/// copies `forget-plaintext` cleans up (`cleanup`), and the leftover copies a
+/// cleanup that has run kept, which the user inspects and deletes by hand
+/// (`by_hand`). Some places hold a copy of the credential, some hold other
+/// plaintext, and some only may hold it, such as a file that cannot be read
+/// or parsed, or the config directory when it cannot be listed (`unlisted`),
+/// which hides its copies from the cleanup. `leftover` says whether a leftover
+/// copy is among the ones to clean up, which `forget-plaintext` may keep.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Copies {
-    held: Vec<PathBuf>,
-    possible: Vec<PathBuf>,
+    cleanup: Places,
+    by_hand: Places,
     unlisted: bool,
+    leftover: bool,
+}
+
+/// Places that hold a copy of the credential, places that hold other
+/// plaintext, and places that may hold plaintext.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Places {
+    held: Vec<PathBuf>,
+    other: Vec<PathBuf>,
+    possible: Vec<PathBuf>,
+}
+
+impl Places {
+    fn is_empty(&self) -> bool {
+        self.held.is_empty() && self.other.is_empty() && self.possible.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.held.len() + self.other.len() + self.possible.len()
+    }
+}
+
+/// Whether a cleanup has run, so the leftover copies that remain are the
+/// ones it kept.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Cleanup {
+    Pending,
+    Done,
+}
+
+/// `paths`, as [`locations`] lists them for `profile` from `file`, sorted as
+/// [`Copies`] says, by what each holds: the config file and a copy holding
+/// the credential its commands read (see [`credential_methods`]; `recorded`
+/// says whether the profile has an enrollment record) hold a copy of it, and
+/// a copy holding only other secrets holds other plaintext.
+///
+/// What `forget-plaintext` keeps of a leftover depends on the credential it
+/// reads from the store, so before a cleanup every copy is one to clean up:
+/// the cleanup names what it keeps. After one (`Cleanup::Done`), a leftover
+/// that remains is one it kept, which goes by hand.
+fn sort_copies(
+    profile: &str,
+    paths: &[PathBuf],
+    file: &RawConfig,
+    recorded: bool,
+    cleanup: Cleanup,
+) -> Copies {
+    let config = config_path();
+    let section = file.section(profile).map(ProfileConfig::trimmed);
+    let methods = credential_methods(section.as_ref(), recorded);
+    let mut copies = Copies::default();
+    for path in paths {
+        if *path == config {
+            copies.cleanup.held.push(path.clone());
+            continue;
+        }
+        if Some(path.as_path()) == config.parent() {
+            copies.cleanup.possible.push(path.clone());
+            copies.unlisted = true;
+            continue;
+        }
+        let raw = match read_regular(path) {
+            Ok(Some(content)) => toml::from_str::<RawConfig>(&content).ok(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Ok(None) | Err(_) => None,
+        };
+        let leftover = path
+            .file_name()
+            .is_some_and(|name| is_named_temp(&name.to_string_lossy()));
+        // No command removes a leftover it cannot read or parse, so one is
+        // left to the user from the start.
+        let places = if leftover && (cleanup == Cleanup::Done || raw.is_none()) {
+            &mut copies.by_hand
+        } else {
+            copies.leftover |= leftover;
+            &mut copies.cleanup
+        };
+        let list = match raw {
+            Some(raw)
+                if raw
+                    .section(profile)
+                    .is_some_and(|section| holds_credential(section, methods.as_deref())) =>
+            {
+                &mut places.held
+            }
+            Some(_) => &mut places.other,
+            None => &mut places.possible,
+        };
+        list.push(path.clone());
+    }
+    copies
 }
 
 impl Copies {
-    /// `paths`, as [`locations`] lists them for `profile`, sorted by what is
-    /// known of them: `locations` lists the config file only when its section
-    /// holds the plaintext, and another copy holds it when it reads as a
-    /// configuration whose section for the profile does.
-    pub fn of(profile: &str, paths: &[PathBuf]) -> Self {
+    /// The plaintext at `paths`, sorted without reading the configuration:
+    /// the config file holds a copy of the credential, and any other place
+    /// may. For a message where the configuration could not be read.
+    pub fn unsorted(paths: &[PathBuf]) -> Self {
         let config = config_path();
-        let (held, possible): (Vec<_>, Vec<_>) = paths
-            .iter()
-            .cloned()
-            .partition(|path| *path == config || holds_plaintext_at(path, profile));
+        let (held, possible): (Vec<_>, Vec<_>) =
+            paths.iter().cloned().partition(|path| *path == config);
         let unlisted = possible
             .iter()
             .any(|path| Some(path.as_path()) == config.parent());
+        let leftover = possible.iter().any(|path| {
+            path.file_name()
+                .is_some_and(|name| is_named_temp(&name.to_string_lossy()))
+        });
         Self {
-            held,
-            possible,
+            cleanup: Places {
+                held,
+                other: Vec::new(),
+                possible,
+            },
+            by_hand: Places::default(),
             unlisted,
+            leftover,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.held.is_empty() && self.possible.is_empty()
+        self.cleanup.is_empty() && self.by_hand.is_empty()
     }
-}
 
-/// Where the copies are, after "a plaintext copy": `remains in A, B`,
-/// `may remain in C`, or `remains in A and may remain in C`, followed, when
-/// the config directory cannot be listed, by the step that lets the cleanup
-/// find its copies. [`locations`] lists that directory only in place of its
-/// staged copies and leftovers, so it ends the list.
-impl std::fmt::Display for Copies {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.fmt_places(f)?;
-        if self.unlisted {
-            f.write_str(
-                " (a directory that cannot be listed: make it readable so they can be found)",
-            )?;
-        }
-        Ok(())
+    /// Whether there are copies `forget-plaintext` cleans up.
+    pub fn removable(&self) -> bool {
+        !self.cleanup.is_empty()
     }
-}
 
-impl Copies {
-    fn fmt_places(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match (self.held.is_empty(), self.possible.is_empty()) {
-            (true, true) => f.write_str("remains nowhere"),
-            (false, true) => write!(f, "remains in {}", join_paths(&self.held)),
-            (true, false) => write!(f, "may remain in {}", join_paths(&self.possible)),
-            (false, false) => write!(
-                f,
+    /// Whether some place is known to hold plaintext.
+    fn holds(&self) -> bool {
+        let Places { held, other, .. } = &self.cleanup;
+        !held.is_empty()
+            || !other.is_empty()
+            || !self.by_hand.held.is_empty()
+            || !self.by_hand.other.is_empty()
+    }
+
+    /// Where the plaintext `forget-plaintext` cleans up is, after `lead`, the
+    /// words for a copy of the credential (`a plaintext copy of its
+    /// credential`): `{lead} remains in A`, `{lead} may remain in C`, or
+    /// `{lead} remains in A and may remain in C`, then `, and other plaintext
+    /// remains in B`; or `plaintext remains in B` when no place may hold a
+    /// copy of the credential. When the config directory cannot be listed,
+    /// the step that lets the cleanup find its copies follows: [`locations`]
+    /// lists that directory only in place of its staged copies and leftovers,
+    /// so it ends the list. A capital in `lead` starts the text.
+    pub fn describe(&self, lead: &str) -> String {
+        let Places {
+            held,
+            other,
+            possible,
+        } = &self.cleanup;
+        let credential = match (held.is_empty(), possible.is_empty()) {
+            (true, true) => None,
+            (false, true) => Some(format!("remains in {}", join_paths(held))),
+            (true, false) => Some(format!("may remain in {}", join_paths(possible))),
+            (false, false) => Some(format!(
                 "remains in {} and may remain in {}",
-                join_paths(&self.held),
-                join_paths(&self.possible)
+                join_paths(held),
+                join_paths(possible)
+            )),
+        };
+        let mut text = match (credential, other.is_empty()) {
+            (Some(credential), true) => format!("{lead} {credential}"),
+            (Some(credential), false) => format!(
+                "{lead} {credential}, and other plaintext remains in {}",
+                join_paths(other)
             ),
+            (None, false) => {
+                let capital = lead.starts_with(|c: char| c.is_uppercase());
+                format!(
+                    "{}laintext remains in {}",
+                    if capital { "P" } else { "p" },
+                    join_paths(other)
+                )
+            }
+            (None, true) => format!("{lead} remains nowhere"),
+        };
+        if self.unlisted {
+            text.push_str(
+                " (a directory that cannot be listed: make it readable so they can be found)",
+            );
         }
+        text
+    }
+
+    /// The step that cleans up the plaintext: `verify`, then
+    /// `forget-plaintext`, which, when a leftover copy is among the places,
+    /// keeps and names one that holds a secret the config file lacks or that
+    /// it cannot read.
+    pub fn cleanup_steps(&self, profile: &str) -> String {
+        format!("run {}", self.cleanup_commands(profile, None))
+    }
+
+    /// `servicenow auth verify`, or `first` when given, then
+    /// `servicenow auth forget-plaintext`, with the note on the leftover
+    /// copies it keeps.
+    pub fn cleanup_commands(&self, profile: &str, first: Option<&str>) -> String {
+        let option = profile_option(profile);
+        let first = first.map_or_else(
+            || format!("`servicenow auth verify {option}`"),
+            str::to_string,
+        );
+        let keeps = if self.leftover {
+            ", which keeps and names a leftover copy that holds a secret the config lacks"
+        } else {
+            ""
+        };
+        format!("{first}, then run `servicenow auth forget-plaintext {option}`{keeps}")
+    }
+
+    /// The plaintext a cleanup kept, and the step: `A holds plaintext, so
+    /// inspect it and delete it by hand`. `None` when there is none.
+    pub fn by_hand(&self) -> Option<String> {
+        if self.by_hand.is_empty() {
+            return None;
+        }
+        let holding: Vec<_> = self
+            .by_hand
+            .held
+            .iter()
+            .chain(&self.by_hand.other)
+            .cloned()
+            .collect();
+        let one = |paths: &[PathBuf], verb: &str| {
+            let verb = match (verb, paths.len()) {
+                ("hold", 1) => "holds",
+                ("hold", _) => "hold",
+                (_, _) => "may hold",
+            };
+            format!("{} {verb} plaintext", join_paths(paths))
+        };
+        let places = match (holding.is_empty(), self.by_hand.possible.is_empty()) {
+            (false, true) => one(&holding, "hold"),
+            (true, false) => one(&self.by_hand.possible, "may"),
+            _ => format!(
+                "{} and {}",
+                one(&holding, "hold"),
+                one(&self.by_hand.possible, "may")
+            ),
+        };
+        let pronoun = if self.by_hand.len() == 1 {
+            "it"
+        } else {
+            "them"
+        };
+        Some(format!(
+            "{places}, so inspect {pronoun} and delete {pronoun} by hand"
+        ))
+    }
+
+    /// Everything that remains, for a summary: `a plaintext copy of the
+    /// credential remains in A`, the plaintext to delete by hand, or both.
+    pub fn summary(&self) -> String {
+        let cleanup = self
+            .removable()
+            .then(|| self.describe("a plaintext copy of the credential"));
+        cleanup
+            .into_iter()
+            .chain(self.by_hand())
+            .collect::<Vec<_>>()
+            .join("; ")
     }
 }
 
@@ -1665,14 +2127,6 @@ fn one_line(path: &Path) -> String {
             }
         })
         .collect()
-}
-
-/// The commands that check a migrated entry and then remove the plaintext.
-fn cleanup_steps(profile: &str) -> String {
-    format!(
-        "run `servicenow auth verify {option}`, then run `servicenow auth forget-plaintext {option}`",
-        option = profile_option(profile)
-    )
 }
 
 /// The instance `profile` saves in its `section`. A stored sign-in is bound
@@ -1794,7 +2248,7 @@ pub fn verify(profile: &str) -> Result<Verified, ApiError> {
     };
     let newer_plaintext = (enrollment.is_some()
         && holds_newer_plaintext(&section, auth_type, &credential))
-    .then(|| newer_plaintext_steps(profile, &section, auth_type, &config_path()));
+    .then(|| newer_plaintext_steps(profile, &section, auth_type, &pair.file));
     Ok(Verified {
         profile: profile.into(),
         backend,
@@ -1969,11 +2423,18 @@ pub fn keeps_plaintext(profile: &str) -> Result<bool, ApiError> {
 /// How a migration ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Migrated {
-    /// The credential is now enrolled; plaintext copies remain at `remaining`.
-    Done { remaining: Vec<PathBuf> },
+    /// The credential is now enrolled; plaintext remains at `remaining`,
+    /// sorted as `copies`.
+    Done {
+        remaining: Vec<PathBuf>,
+        copies: Copies,
+    },
     /// The enrollment record is written but not confirmed on disk; plaintext
-    /// copies remain at `remaining`.
-    NotConfirmed { remaining: Vec<PathBuf> },
+    /// remains at `remaining`, sorted as `copies`.
+    NotConfirmed {
+        remaining: Vec<PathBuf>,
+        copies: Copies,
+    },
     /// Nothing was left to move. `enrolled` says whether the profile has a
     /// valid enrollment record of this Windows user, which `forget-plaintext`
     /// needs before it removes a remaining plaintext copy.
@@ -1982,12 +2443,26 @@ pub enum Migrated {
     Incomplete(&'static str),
 }
 
-/// The advice printed after a successful migration.
+/// The advice printed after a successful migration: the plaintext that
+/// remains, and the steps of the `forget-plaintext` cleanup.
 pub fn migration_advice(profile: &str, remaining: &Copies) -> String {
-    format!(
-        "this secret is now in the Windows DPAPI store. A plaintext copy {remaining}; {}. Older backups may still hold it, so rotate it.",
-        cleanup_steps(profile)
-    )
+    let cleanup = remaining.removable().then(|| {
+        format!(
+            "{}; {}.",
+            remaining.describe("A plaintext copy"),
+            remaining.cleanup_steps(profile)
+        )
+    });
+    // It starts with a path.
+    let by_hand = remaining.by_hand().map(|steps| format!("{steps}."));
+    std::iter::once("this secret is now in the Windows DPAPI store.".to_string())
+        .chain(cleanup)
+        .chain(by_hand)
+        .chain(std::iter::once(
+            "Older backups may still hold it, so rotate it.".to_string(),
+        ))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// The advice printed when the enrollment record is saved but not confirmed
@@ -2003,7 +2478,29 @@ pub fn unconfirmed_migration_advice(profile: &str, remaining: &Copies) -> String
 /// The places a plaintext copy of `profile`'s credential remains, read from
 /// the config file and the leftovers on disk now.
 pub fn plaintext_locations(profile: &str) -> Result<Vec<PathBuf>, ApiError> {
-    Ok(locations(profile, &load_pair()?.file))
+    let pair = load_pair()?;
+    Ok(locations(profile, &pair.file))
+}
+
+/// The plaintext that remains after a migration, and how it is sorted. The
+/// migration stored the plaintext credential of the config file, so that is
+/// what `forget-plaintext` compares the copies against.
+fn migrated_copies(profile: &str) -> Result<(Vec<PathBuf>, Copies), ApiError> {
+    let pair = load_pair()?;
+    let remaining = locations(profile, &pair.file);
+    let copies = sort_copies(
+        profile,
+        &remaining,
+        &pair.file,
+        recorded(&pair, profile),
+        Cleanup::Pending,
+    );
+    Ok((remaining, copies))
+}
+
+/// Whether `profile` has an enrollment record, readable or not.
+fn recorded(pair: &Pair, profile: &str) -> bool {
+    !matches!(pair.records.state(profile), RecordState::Absent)
 }
 
 fn migration_error(error: &Error, details: &RefCell<Details>) -> ApiError {
@@ -2039,13 +2536,13 @@ pub fn migrate(profile: &str) -> Result<Migrated, ApiError> {
         .map_err(|error| migration_error(&error, &details))?;
     match outcome {
         Migration::Migrated(Commit::Confirmed) | Migration::AlreadyPresent(Commit::Confirmed) => {
-            let remaining = locations(profile, &load_pair()?.file);
-            Ok(Migrated::Done { remaining })
+            let (remaining, copies) = migrated_copies(profile)?;
+            Ok(Migrated::Done { remaining, copies })
         }
         Migration::Migrated(Commit::NotConfirmed)
         | Migration::AlreadyPresent(Commit::NotConfirmed) => {
-            let remaining = locations(profile, &load_pair()?.file);
-            Ok(Migrated::NotConfirmed { remaining })
+            let (remaining, copies) = migrated_copies(profile)?;
+            Ok(Migrated::NotConfirmed { remaining, copies })
         }
         Migration::Conflict => Err(ApiError::Other(format!(
             "the DPAPI store already holds a different credential for {profile}; run `{}`",
@@ -2079,18 +2576,12 @@ fn source_fail(details: &RefCell<Details>, error: ApiError) -> Error {
 /// what it did.
 pub fn migrate_automatically(profile: &str) -> Result<AutoMigrated, ApiError> {
     Ok(match migrate(profile)? {
-        Migrated::Done { remaining } => {
-            eprintln!(
-                "{}",
-                migration_advice(profile, &Copies::of(profile, &remaining))
-            );
+        Migrated::Done { copies, .. } => {
+            eprintln!("{}", migration_advice(profile, &copies));
             AutoMigrated::Advised
         }
-        Migrated::NotConfirmed { remaining } => {
-            eprintln!(
-                "{}",
-                unconfirmed_migration_advice(profile, &Copies::of(profile, &remaining))
-            );
+        Migrated::NotConfirmed { copies, .. } => {
+            eprintln!("{}", unconfirmed_migration_advice(profile, &copies));
             AutoMigrated::Advised
         }
         Migrated::NothingToMigrate { .. } => AutoMigrated::Changed,
@@ -2447,7 +2938,10 @@ mod tests {
             remaining_plaintext_notice(
                 "-w",
                 &Copies {
-                    held: vec![config.to_path_buf()],
+                    cleanup: Places {
+                        held: vec![config.to_path_buf()],
+                        ..Places::default()
+                    },
                     ..Copies::default()
                 },
                 config,
@@ -2737,32 +3231,46 @@ mod tests {
         }
     }
 
+    fn paths(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
     #[test]
     fn the_remaining_plaintext_notice_lists_every_copy_and_the_cleanup() {
-        let held = |paths: &[&str]| Copies {
-            held: paths.iter().map(PathBuf::from).collect(),
+        let held = |held: &[&str]| Copies {
+            cleanup: Places {
+                held: paths(held),
+                ..Places::default()
+            },
             ..Copies::default()
         };
         let config = Path::new("/c/config.toml");
         assert_eq!(
-            remaining_plaintext_notice(
-                "w",
-                &held(&["/c/config.toml", "/c/.tmpAb12Cd"]),
-                config,
-                &[]
-            )
-            .unwrap(),
+            remaining_plaintext_notice("w", &held(&["/c/config.toml"]), config, &[]).unwrap(),
             "profile w is in the DPAPI store, but a plaintext copy of its credential remains in \
-             /c/config.toml, /c/.tmpAb12Cd; run `servicenow auth verify --profile w`, then run \
+             /c/config.toml; run `servicenow auth verify --profile w`, then run \
              `servicenow auth forget-plaintext --profile w`"
         );
+        // A leftover copy among them may be one `forget-plaintext` keeps, so
+        // the step says it names those.
+        let with_leftover = Copies {
+            cleanup: Places {
+                held: paths(&["/c/config.toml"]),
+                other: paths(&["/c/.tmpAb12Cd"]),
+                possible: Vec::new(),
+            },
+            leftover: true,
+            ..Copies::default()
+        };
         assert_eq!(
-            remaining_plaintext_notice("w", &held(&["/c/.tmpAb12Cd"]), config, &["token"]).unwrap(),
+            remaining_plaintext_notice("w", &with_leftover, config, &["token"]).unwrap(),
             "profile w is in the DPAPI store, but a plaintext copy of its credential remains in \
-             /c/.tmpAb12Cd; run `servicenow auth verify --profile w`, then run \
-             `servicenow auth forget-plaintext --profile w`, and delete the legacy `token` field, \
-             which its sign-in does not use and `forget-plaintext` keeps, from /c/config.toml by \
-             hand if you no longer need it"
+             /c/config.toml, and other plaintext remains in /c/.tmpAb12Cd; run \
+             `servicenow auth verify --profile w`, then run \
+             `servicenow auth forget-plaintext --profile w`, which keeps and names a leftover \
+             copy that holds a secret the config lacks, and delete the \
+             legacy `token` field, which its sign-in does not use and `forget-plaintext` keeps, \
+             from /c/config.toml by hand if you no longer need it"
         );
         assert_eq!(
             remaining_plaintext_notice("w", &held(&[]), config, &["password", "token"]).unwrap(),
@@ -2774,40 +3282,94 @@ mod tests {
             remaining_plaintext_notice("w", &held(&[]), config, &[]),
             None
         );
+        assert_eq!(
+            migration_advice("w", &with_leftover),
+            "this secret is now in the Windows DPAPI store. A plaintext copy remains in \
+             /c/config.toml, and other plaintext remains in /c/.tmpAb12Cd; run \
+             `servicenow auth verify --profile w`, then run \
+             `servicenow auth forget-plaintext --profile w`, which keeps and names a leftover \
+             copy that holds a secret the config lacks. Older backups \
+             may still hold it, so rotate it."
+        );
+    }
+
+    /// What a cleanup kept is named with the step to delete it by hand, after
+    /// what it may still clean up.
+    #[test]
+    fn a_summary_names_what_the_cleanup_kept_for_deleting_by_hand() {
+        let kept = |held: &[&str], possible: &[&str]| Copies {
+            by_hand: Places {
+                held: paths(held),
+                other: Vec::new(),
+                possible: paths(possible),
+            },
+            ..Copies::default()
+        };
+        assert_eq!(kept(&[], &[]).by_hand(), None);
+        assert_eq!(
+            kept(&["/c/.tmpAb12Cd", "/c/.tmpZz99Yy"], &[]).summary(),
+            "/c/.tmpAb12Cd, /c/.tmpZz99Yy hold plaintext, so inspect them and delete them by hand"
+        );
+        let both = Copies {
+            cleanup: Places {
+                possible: paths(&["/c/config.toml.0123456789abcdef.tmp"]),
+                ..Places::default()
+            },
+            ..kept(&["/c/.tmpAb12Cd"], &["/c/.tmpZz99Yy"])
+        };
+        assert_eq!(
+            both.summary(),
+            "a plaintext copy of the credential may remain in \
+             /c/config.toml.0123456789abcdef.tmp; /c/.tmpAb12Cd holds plaintext and \
+             /c/.tmpZz99Yy may hold plaintext, so inspect them and delete them by hand"
+        );
     }
 
     /// A copy whose content was not checked (a staged copy that cannot be
-    /// parsed, say) is named as one that may hold the credential.
+    /// parsed, say) is named as one that may hold the credential, and one
+    /// holding only other secrets as other plaintext.
     #[test]
     fn copies_name_a_copy_not_known_to_hold_the_credential_as_possible() {
-        let copies = |held: &[&str], possible: &[&str]| Copies {
-            held: held.iter().map(PathBuf::from).collect(),
-            possible: possible.iter().map(PathBuf::from).collect(),
-            unlisted: false,
+        let copies = |held: &[&str], other: &[&str], possible: &[&str]| Copies {
+            cleanup: Places {
+                held: paths(held),
+                other: paths(other),
+                possible: paths(possible),
+            },
+            ..Copies::default()
         };
+        let lead = "a plaintext copy";
         assert_eq!(
-            copies(&["/c/config.toml"], &[]).to_string(),
-            "remains in /c/config.toml"
+            copies(&["/c/config.toml"], &[], &[]).describe(lead),
+            "a plaintext copy remains in /c/config.toml"
         );
         assert_eq!(
-            copies(&[], &["/c/a.tmp", "/c/b.tmp"]).to_string(),
-            "may remain in /c/a.tmp, /c/b.tmp"
+            copies(&[], &[], &["/c/a.tmp", "/c/b.tmp"]).describe(lead),
+            "a plaintext copy may remain in /c/a.tmp, /c/b.tmp"
         );
         assert_eq!(
-            copies(&["/c/config.toml"], &["/c/a.tmp"]).to_string(),
-            "remains in /c/config.toml and may remain in /c/a.tmp"
+            copies(&["/c/config.toml"], &[], &["/c/a.tmp"]).describe(lead),
+            "a plaintext copy remains in /c/config.toml and may remain in /c/a.tmp"
+        );
+        assert_eq!(
+            copies(&[], &["/c/a.tmp"], &[]).describe(lead),
+            "plaintext remains in /c/a.tmp"
+        );
+        assert_eq!(
+            copies(&[], &["/c/a.tmp"], &[]).describe("A plaintext copy"),
+            "Plaintext remains in /c/a.tmp"
         );
         let unlisted = Copies {
             unlisted: true,
-            ..copies(&["/c/config.toml"], &["/c"])
+            ..copies(&["/c/config.toml"], &[], &["/c"])
         };
         assert_eq!(
-            unlisted.to_string(),
-            "remains in /c/config.toml and may remain in /c (a directory that cannot be listed: \
-             make it readable so they can be found)"
+            unlisted.describe(lead),
+            "a plaintext copy remains in /c/config.toml and may remain in /c (a directory that \
+             cannot be listed: make it readable so they can be found)"
         );
         assert_eq!(
-            migration_advice("w", &copies(&[], &["/c/a.tmp"])),
+            migration_advice("w", &copies(&[], &[], &["/c/a.tmp"])),
             "this secret is now in the Windows DPAPI store. A plaintext copy may remain in \
              /c/a.tmp; run `servicenow auth verify --profile w`, then run \
              `servicenow auth forget-plaintext --profile w`. Older backups may still hold it, so \

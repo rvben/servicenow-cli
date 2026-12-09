@@ -82,7 +82,7 @@ pub const ENVIRONMENT: &[EnvVar] = &[
     },
 ];
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, clap::ValueEnum)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum AuthType {
     #[default]

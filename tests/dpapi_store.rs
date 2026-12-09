@@ -311,6 +311,46 @@ async fn forget_plaintext_removes_the_legacy_secret_after_the_store_entry_is_che
     assert!(status.status.success(), "{}", stderr(&status));
 }
 
+/// The advice for a changed plaintext password also names the other places
+/// plaintext remains, and the cleanup that clears them once the password is
+/// settled, in `auth verify` and in `auth migrate`.
+#[tokio::test]
+async fn the_advice_for_a_changed_plaintext_password_lists_the_other_copies() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, rig.config()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        rig.config().replace(SECRET, "fixture-newer-password"),
+    )
+    .unwrap();
+    let others = format!(
+        "a plaintext copy of the credential also remains in {}, so after that, run \
+         `servicenow auth verify --profile {p}`, then run \
+         `servicenow auth forget-plaintext --profile {p}`, which keeps and names",
+        holding.display(),
+        p = rig.profile
+    );
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let text = stderr(&verify);
+    assert!(text.contains("differs from the stored one"), "{text}");
+    assert!(text.contains(&others), "{text}");
+    let migrate = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let text = stdout(&migrate);
+    assert!(text.contains("differs from the stored one"), "{text}");
+    assert!(text.contains(&others), "{text}");
+}
+
 /// A plaintext password changed after migration is one `forget-plaintext`
 /// refuses to remove, so the notice names storing it instead, and following
 /// that ends the notice.
@@ -688,6 +728,892 @@ async fn forget_plaintext_removes_leftover_temporary_copies_holding_the_secret()
     assert!(out.status.success(), "{}", message(&out));
     assert!(!holding.exists(), "the copy holding the secret is removed");
     assert!(unrelated.exists(), "an unrelated temporary file is kept");
+}
+
+/// A leftover holding only the credential the migration stored is a copy
+/// `forget-plaintext` removes, so the advice after the migration, the
+/// notice and `auth status` name it with the config's copy and lead to the
+/// cleanup, not to deleting it by hand.
+#[tokio::test]
+async fn a_leftover_forget_plaintext_removes_is_named_with_the_cleanup() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let (holding, _) = seed_leftovers(&rig);
+    let copies = format!(
+        "remains in {}, {}; run",
+        rig.config_path().display(),
+        holding.display()
+    );
+
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    for out in [
+        migrate,
+        rig.run(&["auth", "verify", "--profile", &rig.profile], ""),
+    ] {
+        let text = message(&out);
+        assert!(text.contains(&copies), "{text}");
+        assert!(!text.contains("by hand"), "{text}");
+    }
+    let status = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "text",
+        ],
+        "",
+    );
+    let text = stdout(&status);
+    assert!(
+        text.contains(&format!(
+            "A plaintext copy of the credential remains in {}, {}.",
+            rig.config_path().display(),
+            holding.display()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("by hand"), "{text}");
+}
+
+/// The config of `content` with a legacy `token` field holding `stray` in
+/// the profile's basic section, which its sign-in does not read.
+fn with_stray_token(content: &str, stray: &str) -> String {
+    let out = content.replacen(
+        "username = \"alice\"\n",
+        &format!("username = \"alice\"\ntoken = \"{stray}\"\n"),
+        1,
+    );
+    assert!(out.contains(stray), "{out}");
+    out
+}
+
+/// A leftover copy of the configuration that holds a secret the config no
+/// longer does, here a legacy field the basic sign-in never compared with the
+/// store, is the only copy of that secret: `forget-plaintext` keeps it and
+/// names it, without printing either secret.
+#[tokio::test]
+async fn forget_plaintext_keeps_a_leftover_holding_a_secret_the_config_lacks() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let stray = "stray-only-in-the-leftover";
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, with_stray_token(&rig.config(), stray)).unwrap();
+
+    let out = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(holding.exists(), "the only copy of the token is kept");
+    let text = message(&out);
+    assert!(
+        text.contains(&format!(
+            "a leftover copy of the configuration, {}, holds a secret that {} does not, so it is kept",
+            holding.display(),
+            rig.config_path().display()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains(SECRET) && !text.contains(stray), "{text}");
+    assert!(!rig.config().contains(SECRET), "{}", rig.config());
+}
+
+/// A leftover whose legacy `password` field holds the secret now in the
+/// store holds nothing the store or the config lacks, so `forget-plaintext`
+/// removes it with the config's copy.
+#[tokio::test]
+async fn forget_plaintext_removes_a_leftover_holding_the_stored_legacy_password() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+            p = rig.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, rig.config()).unwrap();
+    assert!(std::fs::read_to_string(&holding).unwrap().contains(SECRET));
+
+    let out = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        !holding.exists(),
+        "the copy of the stored password is removed"
+    );
+    assert!(!message(&out).contains(".tmpAb12Cd"), "{}", message(&out));
+}
+
+/// A leftover cut off by an interrupted write can hold a secret before the
+/// point where it stops parsing: it is listed where a copy may remain, and
+/// `forget-plaintext` keeps it and names it for deleting by hand.
+#[tokio::test]
+async fn a_truncated_leftover_is_listed_and_kept() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(
+        &holding,
+        format!(
+            "{}\n[profiles.",
+            with_stray_token(&rig.config(), "stray-in-a-truncated-copy")
+        ),
+    )
+    .unwrap();
+    let by_hand = format!(
+        "{} may hold plaintext, so inspect it and delete it by hand",
+        holding.display()
+    );
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    assert!(stderr(&verify).contains(&by_hand), "{}", stderr(&verify));
+    let text_status = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "text",
+        ],
+        "",
+    );
+    assert!(text_status.status.success(), "{}", message(&text_status));
+    assert!(
+        stdout(&text_status).contains(&format!("{by_hand}.")),
+        "{}",
+        stdout(&text_status)
+    );
+    let status = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(status.status.success(), "{}", message(&status));
+    assert!(
+        json(&status)["plaintextLocations"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!(holding.display().to_string())),
+        "{}",
+        stdout(&status)
+    );
+    let out = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        holding.exists(),
+        "a copy that does not parse is never removed"
+    );
+    assert_eq!(
+        json(&out)["plaintextLocations"],
+        serde_json::json!([holding.display().to_string()])
+    );
+    let text = stderr(&out);
+    assert!(
+        text.contains(&format!(
+            "{} may hold plaintext, so inspect it and delete it by hand",
+            holding.display()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("stray-in-a-truncated-copy"), "{text}");
+}
+
+/// A staged copy whose own sign-in does not read its legacy field holds
+/// other plaintext, not a copy of the credential, even when the profile's
+/// sign-in reads that field: it is listed as such, and pruning it does not
+/// count as removing the credential.
+#[tokio::test]
+async fn a_staged_copy_is_judged_by_its_own_sign_in_method() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    assert!(
+        rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let staged = rig.config_dir().join("config.toml.0123456789abcdef.tmp");
+    std::fs::write(
+        &staged,
+        format!(
+            "[profiles.{}]\nauth_type = \"bearer\"\npassword = \"{SECRET}\"\n",
+            rig.profile
+        ),
+    )
+    .unwrap();
+
+    let status = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "text",
+        ],
+        "",
+    );
+    assert!(status.status.success(), "{}", message(&status));
+    let text = stdout(&status);
+    assert!(
+        text.contains(&format!("Plaintext remains in {}.", staged.display())),
+        "{text}"
+    );
+    assert!(!text.contains("copy of the credential"), "{text}");
+    let out = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(!staged.exists(), "the config write removes the staged copy");
+    assert_eq!(json(&out)["plaintextRemoved"], serde_json::json!(false));
+}
+
+/// No command removes a leftover it cannot parse, so `auth migrate` names
+/// one for deleting by hand from the start instead of sending the user to
+/// enroll a profile and run a cleanup that would keep it.
+#[tokio::test]
+async fn migrate_names_a_truncated_leftover_of_an_unenrolled_profile_for_deleting_by_hand() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "keyring", SECRET).status.success());
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, "[profiles.\n").unwrap();
+
+    let out = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "Profile {} has no credential to move, but {} may hold plaintext, so inspect it \
+             and delete it by hand.",
+            rig.profile,
+            holding.display()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("credential-store dpapi"), "{text}");
+    assert!(!text.contains("forget-plaintext"), "{text}");
+}
+
+/// A legacy field the sign-in does not use, left in the config, is named
+/// beside a leftover that may hold plaintext; neither hides the other.
+#[tokio::test]
+async fn migrate_names_an_unused_field_beside_a_truncated_leftover() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    assert!(
+        rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    std::fs::write(
+        rig.config_path(),
+        with_stray_token(&rig.config(), "stray-unused-token"),
+    )
+    .unwrap();
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, "[profiles.\n").unwrap();
+
+    let out = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains(&format!(
+            "{} still holds the legacy `token` field",
+            rig.config_path().display()
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "{} may hold plaintext, so inspect it and delete it by hand",
+            holding.display()
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("stray-unused-token"), "{text}");
+}
+
+/// The advice after a migration names a leftover that no command removes,
+/// one that does not parse, for deleting by hand.
+#[tokio::test]
+async fn the_migration_advice_names_a_truncated_leftover_for_deleting_by_hand() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, "[profiles.\n").unwrap();
+
+    let out = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert_eq!(json(&out)["migrated"], serde_json::json!(true));
+    assert!(
+        message(&out).contains(&format!(
+            "{} may hold plaintext, so inspect it and delete it by hand.",
+            holding.display()
+        )),
+        "{}",
+        message(&out)
+    );
+}
+
+/// A blank `auth_type` in a leftover reads as no method, as the sign-in
+/// reads it: basic. Its copy of the stored password is removed as when the
+/// field is absent.
+#[tokio::test]
+async fn forget_plaintext_reads_a_blank_auth_type_in_a_leftover_as_basic() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+            p = rig.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    let copy = rig
+        .config()
+        .replacen("username = ", "auth_type = \"   \"\nusername = ", 1);
+    assert!(
+        copy.contains("auth_type = \"   \"") && copy.contains(SECRET),
+        "{copy}"
+    );
+    std::fs::write(&holding, copy).unwrap();
+
+    let out = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        !holding.exists(),
+        "the copy of the stored password is removed: {}",
+        message(&out)
+    );
+}
+
+/// `logout` removes the profile's secrets on purpose, but not another
+/// profile's: a leftover that holds one the config lacks is kept.
+#[tokio::test]
+async fn logout_keeps_a_leftover_holding_another_profiles_secret_the_config_lacks() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(
+        &holding,
+        format!(
+            "{}\n[profiles.other]\ninstance = \"https://other.example.com\"\npassword = \"only-in-the-leftover\"\n",
+            rig.config()
+        ),
+    )
+    .unwrap();
+
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(holding.exists(), "the other profile's only secret is kept");
+    let text = message(&out);
+    assert!(text.contains(".tmpAb12Cd"), "{text}");
+    assert!(!text.contains("only-in-the-leftover"), "{text}");
+}
+
+/// An inline secret is used as written: one that differs from the config's
+/// only in surrounding spaces is another secret, so `logout` keeps the
+/// leftover that holds it.
+#[tokio::test]
+async fn logout_compares_another_profiles_inline_secret_as_written() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let other = "\n[profiles.other]\ninstance = \"https://other.example.com\"\nauth_type = \"basic\"\nusername = \"bob\"\ncredential_store = \"file\"\n\n[profiles.other.credential]\nkind = \"basic\"\nusername = \"bob\"\n";
+    let live = format!("{}{other}password = \"other-pw\"\n", rig.config());
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(
+        &holding,
+        format!("{}{other}password = \" other-pw \"\n", rig.config()),
+    )
+    .unwrap();
+    std::fs::write(rig.config_path(), live).unwrap();
+
+    let out = rig.run(&["auth", "logout", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        holding.exists(),
+        "the spaced password is another secret, kept"
+    );
+    assert!(message(&out).contains(".tmpAb12Cd"), "{}", message(&out));
+}
+
+/// A leftover written while the profile signed in with a bearer token holds
+/// that token as a secret the user set, not as an OAuth token the tool
+/// rotates: after a switch to OAuth, `forget-plaintext` keeps the leftover
+/// holding the only copy of it.
+#[tokio::test]
+async fn forget_plaintext_keeps_a_leftover_bearer_token_after_a_switch_to_oauth() {
+    let rig = Rig::new();
+    let server = token_server("new-access", 0).await;
+    rig.seed_legacy_oauth(&server, Some("old-refresh"), "client-1");
+    migrate_oauth(&rig);
+    let bearer = "bearer-only-in-the-leftover";
+    let config = rig.config();
+    assert_eq!(config.matches("auth_type = \"oauth\"").count(), 1);
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(
+        &holding,
+        config.replace(
+            "auth_type = \"oauth\"",
+            &format!("auth_type = \"bearer\"\ntoken = \"{bearer}\""),
+        ),
+    )
+    .unwrap();
+
+    let out = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(
+        holding.exists(),
+        "the only copy of the bearer token is kept"
+    );
+    let text = message(&out);
+    assert!(text.contains(".tmpAb12Cd"), "{text}");
+    assert!(!text.contains(bearer), "{text}");
+}
+
+/// `[profiles.default]` is not the `default` profile, which is `[default]`:
+/// `logout --profile default` removes the secrets of `[default]` on purpose,
+/// but keeps a leftover holding one only `[profiles.default]` has.
+#[tokio::test]
+async fn logout_of_default_keeps_a_leftover_holding_a_named_default_sections_secret() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    let config = format!(
+        "[default]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+        uri = server.uri(),
+    );
+    std::fs::write(rig.config_path(), &config).unwrap();
+    let named = "only-in-the-named-default";
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(
+        &holding,
+        format!(
+            "{config}\n[profiles.default]\ninstance = \"{uri}\"\npassword = \"{named}\"\n",
+            uri = server.uri()
+        ),
+    )
+    .unwrap();
+
+    let out = rig.run(&["auth", "logout", "--profile", "default"], "");
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(holding.exists(), "the named section's only secret is kept");
+    let text = message(&out);
+    assert!(text.contains(".tmpAb12Cd"), "{text}");
+    assert!(!text.contains(named) && !text.contains(SECRET), "{text}");
+}
+
+/// A staged copy whose only secret is a legacy field the profile's sign-in
+/// does not read holds no copy of the credential, but it holds plaintext: it
+/// is listed as other plaintext, and the config write `forget-plaintext`
+/// makes removes it.
+#[tokio::test]
+async fn a_staged_copy_holding_only_an_unused_field_is_listed_as_other_plaintext() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    assert!(
+        rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let staged = rig.config_dir().join("config.toml.0123456789abcdef.tmp");
+    std::fs::write(
+        &staged,
+        with_stray_token(&rig.config(), "stray-only-in-staged"),
+    )
+    .unwrap();
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let text = message(&verify);
+    assert!(
+        text.contains(&format!(
+            "but plaintext remains in {}; run `servicenow auth verify --profile {p}`, \
+             then run `servicenow auth forget-plaintext --profile {p}`",
+            staged.display(),
+            p = rig.profile
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("copy of its credential"), "{text}");
+    assert!(!text.contains("by hand"), "{text}");
+    assert!(!text.contains("stray-only-in-staged"), "{text}");
+    let status = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(status.status.success(), "{}", message(&status));
+    assert_eq!(
+        json(&status)["plaintextLocations"],
+        serde_json::json!([staged.display().to_string()])
+    );
+    let forget = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forget.status.success(), "{}", message(&forget));
+    assert!(!staged.exists(), "the config write removes the staged copy");
+}
+
+/// Before the cleanup, the notice lists a leftover with every other copy and
+/// says `forget-plaintext` keeps a leftover holding a secret the config
+/// lacks. `forget-plaintext` keeps it and leaves it to the user by name, and
+/// the summary does not read as if no plaintext remained.
+#[tokio::test]
+async fn a_leftover_forget_plaintext_keeps_is_named_for_deleting_by_hand() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(
+        &holding,
+        with_stray_token(&rig.config(), "stray-only-in-the-leftover"),
+    )
+    .unwrap();
+    let by_hand = format!(
+        "{} holds plaintext, so inspect it and delete it by hand",
+        holding.display()
+    );
+
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let text = message(&verify);
+    assert!(
+        text.contains(&format!(
+            "a plaintext copy of its credential remains in {}, {}; run \
+             `servicenow auth verify --profile {p}`, then run \
+             `servicenow auth forget-plaintext --profile {p}`, which keeps and names \
+             a leftover copy that holds a secret the config lacks",
+            rig.config_path().display(),
+            holding.display(),
+            p = rig.profile
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("by hand"), "{text}");
+
+    let text_run = |args: &[&str]| {
+        let mut full = args.to_vec();
+        full.extend(["--profile", &rig.profile, "-o", "text"]);
+        let out = rig.run(&full, "");
+        assert!(out.status.success(), "{}", message(&out));
+        assert!(holding.exists(), "the only copy of the token is kept");
+        stdout(&out)
+    };
+    let first = text_run(&["auth", "forget-plaintext"]);
+    assert!(
+        first.contains(&format!(
+            "Removed the plaintext credential of profile {}, but {by_hand}.",
+            rig.profile
+        )),
+        "{first}"
+    );
+    let again = text_run(&["auth", "forget-plaintext"]);
+    assert!(
+        again.contains(&format!(
+            "Profile {} had no plaintext credential to remove, but {by_hand}.",
+            rig.profile
+        )),
+        "{again}"
+    );
+    let status = text_run(&["auth", "status", "--offline"]);
+    assert!(
+        status.contains(&format!(
+            "A plaintext copy of the credential remains in {}.",
+            holding.display()
+        )),
+        "{status}"
+    );
+}
+
+/// A leftover that cannot be read may hold the credential: it is named
+/// where a copy may remain, and never removed, since nothing shows what
+/// it holds.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unreadable_leftover_is_named_and_kept() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let holding = rig.config_dir().join(".tmpAb12Cd");
+    std::fs::write(&holding, rig.config()).unwrap();
+    let mut no_access = std::fs::metadata(&holding).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut no_access, 0o000);
+    std::fs::set_permissions(&holding, no_access).unwrap();
+    if std::fs::read(&holding).is_ok() {
+        // Root reads a mode-000 file.
+        return;
+    }
+
+    let out = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(holding.exists(), "an unreadable leftover is never removed");
+    assert_eq!(
+        json(&out)["plaintextLocations"],
+        serde_json::json!([holding.display().to_string()])
+    );
+    let text = stderr(&out);
+    assert!(
+        text.contains(&format!(
+            "{} may hold plaintext, so inspect it and delete it by hand",
+            holding.display()
+        )),
+        "{text}"
+    );
+}
+
+/// `plaintextRemoved` counts a staged copy that held the credential and that
+/// the config write removed.
+#[tokio::test]
+async fn forget_plaintext_reports_a_pruned_staged_copy_as_removed() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    assert!(
+        rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let staged = rig.config_dir().join("config.toml.0123456789abcdef.tmp");
+    std::fs::write(
+        &staged,
+        format!(
+            "[profiles.{}]\nusername = \"alice\"\npassword = \"{SECRET}\"\n",
+            rig.profile
+        ),
+    )
+    .unwrap();
+
+    let out = rig.run(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(!staged.exists(), "the config write removes the staged copy");
+    assert_eq!(json(&out)["plaintextRemoved"], serde_json::json!(true));
+    assert_eq!(json(&out)["plaintextLocations"], serde_json::json!([]));
+}
+
+/// A pruned staged copy whose only secret is a field the profile's sign-in
+/// does not read held no copy of the credential, and nothing shows that one
+/// which does not parse held one, so `plaintextRemoved` stays false.
+#[tokio::test]
+async fn forget_plaintext_does_not_count_a_pruned_staged_copy_without_the_credential() {
+    for content in [None, Some("!".to_owned())] {
+        forget_plaintext_prunes_a_staged_copy(content, &[], false).await;
+    }
+}
+
+/// A pruned staged copy counts only when it holds the stored credential
+/// itself: an inline credential of another kind or a different password is
+/// no copy of it, and a legacy `password` in a section saved for a bearer
+/// sign-in is not one either, whatever `SERVICENOW_AUTH_TYPE` says. An
+/// inline credential with the stored password is one.
+#[tokio::test]
+async fn forget_plaintext_counts_a_pruned_staged_copy_only_when_it_holds_the_stored_credential() {
+    let section = "[profiles.PROFILE]\nusername = \"alice\"\n";
+    let other_kind = format!(
+        "{section}auth_type = \"bearer\"\n[profiles.PROFILE.credential]\nkind = \"bearer\"\naccess_token = \"other-token\"\n"
+    );
+    let other_password = format!("{section}password = \"other-password\"\n");
+    let bearer_section = format!("{section}auth_type = \"bearer\"\npassword = \"{SECRET}\"\n");
+    let inline_copy = format!(
+        "{section}[profiles.PROFILE.credential]\nkind = \"basic\"\npassword = \"{SECRET}\"\n"
+    );
+    forget_plaintext_prunes_a_staged_copy(Some(other_kind), &[], false).await;
+    forget_plaintext_prunes_a_staged_copy(Some(other_password), &[], false).await;
+    forget_plaintext_prunes_a_staged_copy(
+        Some(bearer_section),
+        &[("SERVICENOW_AUTH_TYPE", "basic")],
+        false,
+    )
+    .await;
+    forget_plaintext_prunes_a_staged_copy(Some(inline_copy), &[], true).await;
+}
+
+/// Runs `forget-plaintext` on a migrated profile beside a staged copy (by
+/// default the config with a stray token added; `PROFILE` in `content`
+/// stands for the rig's profile) and checks that the config write prunes
+/// it and whether `plaintextRemoved` counts it.
+async fn forget_plaintext_prunes_a_staged_copy(
+    content: Option<String>,
+    env: &[(&str, &str)],
+    counted: bool,
+) {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    assert!(
+        rig.run(&["auth", "migrate", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    assert!(
+        rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "")
+            .status
+            .success()
+    );
+    let staged = rig.config_dir().join("config.toml.0123456789abcdef.tmp");
+    std::fs::write(
+        &staged,
+        content.map_or_else(
+            || with_stray_token(&rig.config(), "stray-only-in-staged"),
+            |content| content.replace("PROFILE", &rig.profile),
+        ),
+    )
+    .unwrap();
+
+    let out = rig.run_with(
+        &[
+            "auth",
+            "forget-plaintext",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "json",
+        ],
+        "",
+        env,
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    assert!(!staged.exists(), "the config write removes the staged copy");
+    assert_eq!(json(&out)["plaintextRemoved"], serde_json::json!(counted));
+    assert_eq!(json(&out)["plaintextLocations"], serde_json::json!([]));
 }
 
 #[tokio::test]
@@ -3726,7 +4652,7 @@ async fn an_unconfirmed_migration_reports_the_remaining_copy_and_leads_to_forget
     assert!(text.status.success(), "{}", message(&text));
     assert!(
         stdout(&text).contains(&format!(
-            "run `servicenow auth verify --profile {p}`, then `servicenow auth forget-plaintext --profile {p}`",
+            "run `servicenow auth verify --profile {p}`, then run `servicenow auth forget-plaintext --profile {p}`",
             p = rig.profile
         )),
         "{}",
@@ -4066,10 +4992,10 @@ async fn forget_plaintext_on_an_unmigrated_profile_names_a_step_this_host_suppor
 }
 
 /// A plaintext copy left behind by an earlier writer does not make a profile
-/// enrolled, and `forget-plaintext` refuses one that is not, so `auth migrate`
-/// must not send it there before it is enrolled.
+/// enrolled, and `forget-plaintext` refuses one that is not, so `auth
+/// migrate` sends the user to enroll before `forget-plaintext`.
 #[tokio::test]
-async fn migrate_with_only_leftover_copies_of_an_unenrolled_profile_advises_enrolling_first() {
+async fn migrate_with_only_leftover_copies_of_an_unenrolled_profile_leads_to_enrolling_first() {
     let rig = Rig::new();
     let server = user_server().await;
     rig.seed_legacy(&server, Some("file"), SECRET);
@@ -4082,16 +5008,23 @@ async fn migrate_with_only_leftover_copies_of_an_unenrolled_profile_advises_enro
     );
     assert!(out.status.success(), "{}", message(&out));
     let text = stdout(&out);
-    assert!(text.contains(".tmpAb12Cd"), "{text}");
-    assert!(text.contains("not enrolled in the DPAPI store"), "{text}");
     assert!(
         text.contains(&format!(
-            "auth login --profile {} --credential-store dpapi",
+            "a plaintext copy remains in {}, and the profile is not enrolled in the DPAPI \
+             store; run `servicenow auth login --profile {p} --credential-store dpapi`",
+            holding.display(),
+            p = rig.profile
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "then run `servicenow auth forget-plaintext --profile {}`, which keeps and names",
             rig.profile
         )),
         "{text}"
     );
-    assert!(!text.contains("auth verify"), "{text}");
+    assert!(!text.contains("by hand"), "{text}");
     let forget = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
     assert_eq!(forget.status.code(), Some(2), "{}", message(&forget));
 }
@@ -4432,7 +5365,7 @@ async fn migrate_treats_a_plaintext_marker_beside_an_enrollment_as_a_leftover() 
     assert!(!stdout(&text).contains("by choice"), "{}", stdout(&text));
     assert!(
         stdout(&text).contains(&format!(
-            "run `servicenow auth verify --profile {p}`, then `servicenow auth forget-plaintext --profile {p}`",
+            "run `servicenow auth verify --profile {p}`, then run `servicenow auth forget-plaintext --profile {p}`",
             p = rig.profile
         )),
         "{}",
