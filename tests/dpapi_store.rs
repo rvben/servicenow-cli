@@ -32,6 +32,22 @@ async fn dpapi_sign_in_keeps_the_secret_in_the_store_only() {
     server.verify().await;
 }
 
+/// PowerShell with a UTF-8 `$OutputEncoding` pipes a byte-order mark before
+/// the text and ends the line with CRLF; the secret read from stdin is the
+/// text alone.
+#[tokio::test]
+async fn a_secret_piped_with_a_byte_order_mark_and_crlf_is_read_without_them() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let output = rig.init_basic(&server, "dpapi", &format!("\u{feff}{SECRET}\r"));
+    assert!(output.status.success(), "{}", stderr(&output));
+
+    expect_auth(&server, &basic_header("alice", SECRET), 1).await;
+    let status = rig.run(&["auth", "status", "--profile", &rig.profile], "");
+    assert!(status.status.success(), "{}", stderr(&status));
+    server.verify().await;
+}
+
 #[tokio::test]
 async fn logout_removes_the_record_and_the_entry_and_later_commands_send_nothing() {
     let rig = Rig::new();

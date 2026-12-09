@@ -2468,7 +2468,13 @@ fn read_login_secret(
         std::io::stdin()
             .read_to_string(&mut value)
             .map_err(|error| ApiError::Other(format!("failed to read secret: {error}")))?;
-        value.trim_end_matches(['\r', '\n']).to_string()
+        // PowerShell with a UTF-8 `$OutputEncoding` writes a byte-order
+        // mark before the text it pipes to a native command.
+        value
+            .strip_prefix('\u{feff}')
+            .unwrap_or(&value)
+            .trim_end_matches(['\r', '\n'])
+            .to_string()
     } else {
         if !std::io::stdin().is_terminal() {
             return Err(ApiError::InvalidInput(format!(
