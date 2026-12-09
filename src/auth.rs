@@ -134,19 +134,22 @@ fn contains_microsoft_login(body: &str) -> bool {
 }
 
 /// `redirect_uri` parsed, with its port, when it is one the OAuth sign-in
-/// listens on: `http` on the loopback host with an explicit port.
+/// listens on: `http` on the loopback host with an explicit port other
+/// than 0, which would bind a different port from the one the instance
+/// redirects the browser to.
 pub(crate) fn loopback_redirect(redirect_uri: &str) -> Result<(reqwest::Url, u16), ApiError> {
     let redirect = reqwest::Url::parse(redirect_uri)
         .map_err(|error| ApiError::InvalidInput(format!("invalid OAuth redirect URI: {error}")))?;
     match redirect.port() {
         Some(port)
-            if redirect.scheme() == "http"
+            if port != 0
+                && redirect.scheme() == "http"
                 && matches!(redirect.host_str(), Some("127.0.0.1" | "localhost")) =>
         {
             Ok((redirect, port))
         }
         _ => Err(ApiError::InvalidInput(
-            "OAuth redirect URI must use http://127.0.0.1:<port>/path or localhost".into(),
+            "OAuth redirect URI must use http://127.0.0.1:<port>/path or localhost, with a port other than 0".into(),
         )),
     }
 }
@@ -737,5 +740,27 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(error, ApiError::InvalidInput(_)));
+    }
+
+    /// Port 0 binds some free port, never the one the instance redirects
+    /// the browser to, so the sign-in is refused up front instead of waiting
+    /// for a callback that cannot arrive.
+    #[tokio::test]
+    async fn rejects_an_oauth_redirect_on_port_zero() {
+        let login = oauth_login(
+            "dev12345",
+            "client",
+            None,
+            None,
+            "http://127.0.0.1:0/callback",
+            false,
+        );
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), login)
+            .await
+            .expect("the sign-in waits for a callback instead of refusing")
+            .unwrap_err();
+        assert!(matches!(error, ApiError::InvalidInput(_)), "{error}");
+        assert!(loopback_redirect("http://localhost:0/").is_err());
+        assert!(loopback_redirect("http://localhost:1/").is_ok());
     }
 }
