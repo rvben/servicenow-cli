@@ -4343,6 +4343,86 @@ async fn the_notice_for_a_changed_password_leads_to_verify_on_a_saved_setting_mi
     assert_leads_to_verify(&rig, &stderr(&out));
 }
 
+/// The enrollment record, not a `plaintext` marker left beside it, decides
+/// where an enrolled profile signs in from, so `auth migrate` treats the
+/// marker's credential as a leftover copy, never as plaintext kept by choice,
+/// and reports a failing `verify` in either format.
+#[tokio::test]
+async fn migrate_treats_a_plaintext_marker_beside_an_enrollment_as_a_leftover() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let marked = rig.config().replacen(
+        "credential_store = \"file\"\n",
+        "credential_store = \"plaintext\"\n",
+        1,
+    );
+    assert!(marked.contains("\"plaintext\""), "{marked}");
+    std::fs::write(rig.config_path(), &marked).unwrap();
+
+    let json_out = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(json_out.status.success(), "{}", message(&json_out));
+    assert_eq!(
+        json(&json_out)["keptPlaintext"],
+        false,
+        "{}",
+        stdout(&json_out)
+    );
+    let text = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(text.status.success(), "{}", message(&text));
+    assert!(!stdout(&text).contains("by choice"), "{}", stdout(&text));
+    assert!(
+        stdout(&text).contains(&format!(
+            "run `servicenow auth verify --profile {p}`, then `servicenow auth forget-plaintext --profile {p}`",
+            p = rig.profile
+        )),
+        "{}",
+        stdout(&text)
+    );
+
+    let mismatched = marked.replacen("username = \"alice\"\n", "username = \"bob\"\n", 1);
+    assert!(mismatched.contains("\"bob\""), "{mismatched}");
+    std::fs::write(rig.config_path(), mismatched).unwrap();
+    let env = [("SERVICENOW_USERNAME", "alice")];
+    for format in ["text", "json"] {
+        let migrate = rig.run_with(
+            &["auth", "migrate", "--profile", &rig.profile, "-o", format],
+            "",
+            &env,
+        );
+        assert!(!migrate.status.success(), "{format}: {}", stdout(&migrate));
+        assert!(
+            message(&migrate).contains(&format!("the saved sign-in for {} is for", rig.profile)),
+            "{format}: {}",
+            message(&migrate)
+        );
+    }
+    std::fs::write(rig.config_path(), &marked).unwrap();
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+    let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forgotten.status.success(), "{}", message(&forgotten));
+    let config = rig.config();
+    assert!(!config.contains(SECRET), "{config}");
+    let after = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(after.status.success(), "{}", message(&after));
+    assert!(
+        stdout(&after).contains("has no plaintext credential to move"),
+        "{}",
+        stdout(&after)
+    );
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    assert!(verify.status.success(), "{}", message(&verify));
+}
+
 /// With no plaintext left there is nothing to clean up, so a command whose
 /// environment overrides a saved setting the stored sign-in was not made for
 /// prints no notice: the sign-in it uses is the one in use, not a fault.

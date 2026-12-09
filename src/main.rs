@@ -1236,7 +1236,9 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                     (false, None, false, profile::plaintext_locations(&profile)?)
                 }
             };
-            let kept_plaintext = !migrated && profile::keeps_plaintext(&profile)?;
+            // The enrollment record, not a `plaintext` marker beside it,
+            // decides where an enrolled profile signs in from.
+            let kept_plaintext = !migrated && !enrolled && profile::keeps_plaintext(&profile)?;
             // The check `forget-plaintext` makes: when it fails, so would the
             // cleanup, so its failure is the answer in either format.
             let newer = if !migrated && !kept_plaintext && enrolled && !remaining.is_empty() {
