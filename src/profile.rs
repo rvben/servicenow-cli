@@ -576,6 +576,7 @@ fn dpapi_sign_in(
     };
 
     let mut section = request.section.clone();
+    keep_unused_legacy(profile, &previous, &mut section)?;
     section.credential_store = Some("dpapi".into());
     let mut file = previous.clone();
     file.set_section(profile, section);
@@ -680,6 +681,7 @@ fn replace(held: &mut Held, request: &SignIn<'_>) -> Result<(), ApiError> {
         )?;
     }
     let mut section = request.section.clone();
+    keep_unused_legacy(profile, &previous, &mut section)?;
     match request.target {
         Target::Keyring => section.credential_store = Some("keyring".into()),
         Target::Plaintext => {
@@ -774,6 +776,34 @@ fn replace(held: &mut Held, request: &SignIn<'_>) -> Result<(), ApiError> {
     {
         warn(&format!(
             "the previous keyring entry could not be removed: {error}"
+        ));
+    }
+    Ok(())
+}
+
+/// Keeps in the `section` a sign-in saves over the `previous` one the legacy
+/// fields that hold a secret its method does not read, naming each, as
+/// `forget-plaintext` keeps them: the sign-in replaces only the field it
+/// reads, and dropping another would lose a secret nothing else holds.
+fn keep_unused_legacy(
+    profile: &str,
+    previous: &RawConfig,
+    section: &mut ProfileConfig,
+) -> Result<(), ApiError> {
+    let Some(old) = previous.section(profile) else {
+        return Ok(());
+    };
+    let auth_type = auth_type_of(section)?;
+    let (_, kept) = old.clone().clear_superseded(auth_type);
+    for field in kept {
+        match field {
+            "password" => section.password.clone_from(&old.password),
+            "token" => section.token.clone_from(&old.token),
+            other => unreachable!("`clear_superseded` names no `{other}` field"),
+        }
+        warn(&format!(
+            "profile {profile} also keeps a `{field}` field that its {} sign-in does not use, so it stays in the config; delete it by hand if you no longer need it",
+            auth_type.as_str()
         ));
     }
     Ok(())

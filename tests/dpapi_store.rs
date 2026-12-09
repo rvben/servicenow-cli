@@ -437,6 +437,44 @@ async fn logout_removes_leftover_temporary_copies_holding_the_secret() {
     assert!(!message(&out).contains(".tmpAb12Cd"), "{}", message(&out));
 }
 
+/// `auth login` saves the section of the sign-in it makes, which reads one
+/// legacy field: another one that holds a secret is kept and named, as
+/// `forget-plaintext` keeps it, not dropped with the rest of the section.
+#[tokio::test]
+async fn login_keeps_a_legacy_field_its_sign_in_does_not_use() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    let stray = "stray-token-never-migrated";
+    seed_with_stray_token(&rig, &server, stray);
+
+    let out = rig.run(
+        &["auth", "login", "--profile", &rig.profile, "--secret-stdin"],
+        &format!("{SECRET}\n"),
+    );
+    assert!(out.status.success(), "{}", message(&out));
+    let config = rig.config();
+    assert!(!config.contains(SECRET), "the stored secret goes: {config}");
+    assert!(config.contains(stray), "the unused token stays: {config}");
+    let text = stderr(&out);
+    assert!(text.contains("`token`"), "the kept field is named: {text}");
+    assert!(!text.contains("`password`"), "{text}");
+}
+
+/// A legacy basic profile whose section also holds a `token` field with
+/// `stray`, which its basic sign-in does not use.
+fn seed_with_stray_token(rig: &Rig, server: &wiremock::MockServer, stray: &str) {
+    std::fs::create_dir_all(rig.config_dir()).unwrap();
+    std::fs::write(
+        rig.config_path(),
+        format!(
+            "active_profile = \"{p}\"\n\n[profiles.{p}]\ninstance = \"{uri}\"\nauth_type = \"basic\"\nusername = \"alice\"\npassword = \"{SECRET}\"\ntoken = \"{stray}\"\n",
+            p = rig.profile,
+            uri = server.uri(),
+        ),
+    )
+    .unwrap();
+}
+
 #[tokio::test]
 async fn forget_plaintext_keeps_a_legacy_field_its_sign_in_never_compared() {
     let rig = Rig::new();

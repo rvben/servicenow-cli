@@ -245,7 +245,8 @@ or `token` field that the profile's sign-in method does not use (a `token` on a
 basic profile, say) was never compared with the DPAPI entry, so
 `forget-plaintext` leaves it in the config, lists it among the remaining
 plaintext locations and warns; delete it by hand if you no longer need it.
-For a profile that is not in the DPAPI store,
+`auth login` keeps such a field too, and warns the same way, when it saves a
+new sign-in over the profile. For a profile that is not in the DPAPI store,
 `auth status` and `auth migrate` also read the fields by the method the
 commands sign in with, which `SERVICENOW_AUTH_TYPE` can override, and never
 advise deleting one that method or the saved one reads. A profile in the
@@ -398,8 +399,10 @@ printed. A credential from a
 notice.
 
 On macOS and Linux, run the `servicenow auth login` command the notice names.
-It stores the credential in the OS keychain and removes the plaintext fields
-from `config.toml`. Add `--secret-stdin` to pipe a password or token when not
+It stores the credential in the OS keychain and removes from `config.toml`
+the plaintext field it replaces. A legacy `password` or `token` field the
+sign-in does not use stays, and the sign-in warns and names it: delete it
+from `config.toml` by hand if you no longer need it. Add `--secret-stdin` to pipe a password or token when not
 at a terminal; a browser profile signs in through the browser again. Without a
 keychain, as on a headless Linux host, the sign-in fails and names
 `--credential-store plaintext`. Earlier versions wrote the `file` marker for
