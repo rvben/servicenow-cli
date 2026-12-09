@@ -911,7 +911,9 @@ pub fn retire(profile: &str, how: Retire) -> Result<Retired, ApiError> {
 
 /// Every place a plaintext copy of the profile's credential may remain: the
 /// config file while it holds one, staged copies of it that may hold one,
-/// and leftover temporary files that parse as a configuration holding one.
+/// and leftover temporary files that parse as a configuration holding one;
+/// or, when the config directory cannot be listed, that directory, where
+/// such copies cannot be ruled out.
 pub(crate) fn locations(profile: &str, file: &RawConfig) -> Vec<PathBuf> {
     let path = config_path();
     let mut found = Vec::new();
@@ -921,12 +923,13 @@ pub(crate) fn locations(profile: &str, file: &RawConfig) -> Vec<PathBuf> {
     {
         found.push(path.clone());
     }
-    if let Ok(staged) = dpapi_store::durable::staged_copies(&path) {
-        found.extend(
+    match dpapi_store::durable::staged_copies(&path) {
+        Ok(staged) => found.extend(
             staged
                 .into_iter()
                 .filter(|copy| staged_may_hold(copy, profile)),
-        );
+        ),
+        Err(_) => found.extend(path.parent().map(Path::to_path_buf)),
     }
     found.extend(leftovers(profile));
     found
@@ -1528,11 +1531,13 @@ pub fn remaining_plaintext(
 
 /// Plaintext copies of a profile's credential, for a message: those known to
 /// hold it, and those that only may, such as a staged copy that cannot be
-/// read or parsed or is not a regular file.
+/// read or parsed or is not a regular file, or the config directory when it
+/// cannot be listed (`unlisted`), which hides its copies from the cleanup.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Copies {
     held: Vec<PathBuf>,
     possible: Vec<PathBuf>,
+    unlisted: bool,
 }
 
 impl Copies {
@@ -1542,11 +1547,18 @@ impl Copies {
     /// configuration whose section for the profile does.
     pub fn of(profile: &str, paths: &[PathBuf]) -> Self {
         let config = config_path();
-        let (held, possible) = paths
+        let (held, possible): (Vec<_>, Vec<_>) = paths
             .iter()
             .cloned()
             .partition(|path| *path == config || holds_plaintext_at(path, profile));
-        Self { held, possible }
+        let unlisted = possible
+            .iter()
+            .any(|path| Some(path.as_path()) == config.parent());
+        Self {
+            held,
+            possible,
+            unlisted,
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -1555,9 +1567,24 @@ impl Copies {
 }
 
 /// Where the copies are, after "a plaintext copy": `remains in A, B`,
-/// `may remain in C`, or `remains in A and may remain in C`.
+/// `may remain in C`, or `remains in A and may remain in C`, followed, when
+/// the config directory cannot be listed, by the step that lets the cleanup
+/// find its copies. [`locations`] lists that directory only in place of its
+/// staged copies and leftovers, so it ends the list.
 impl std::fmt::Display for Copies {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.fmt_places(f)?;
+        if self.unlisted {
+            f.write_str(
+                " (a directory that cannot be listed: make it readable so they can be found)",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+impl Copies {
+    fn fmt_places(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match (self.held.is_empty(), self.possible.is_empty()) {
             (true, true) => f.write_str("remains nowhere"),
             (false, true) => write!(f, "remains in {}", join_paths(&self.held)),
@@ -2342,7 +2369,7 @@ mod tests {
                 "-w",
                 &Copies {
                     held: vec![config.to_path_buf()],
-                    possible: Vec::new()
+                    ..Copies::default()
                 },
                 config,
                 &[]
@@ -2635,7 +2662,7 @@ mod tests {
     fn the_remaining_plaintext_notice_lists_every_copy_and_the_cleanup() {
         let held = |paths: &[&str]| Copies {
             held: paths.iter().map(PathBuf::from).collect(),
-            possible: Vec::new(),
+            ..Copies::default()
         };
         let config = Path::new("/c/config.toml");
         assert_eq!(
@@ -2677,6 +2704,7 @@ mod tests {
         let copies = |held: &[&str], possible: &[&str]| Copies {
             held: held.iter().map(PathBuf::from).collect(),
             possible: possible.iter().map(PathBuf::from).collect(),
+            unlisted: false,
         };
         assert_eq!(
             copies(&["/c/config.toml"], &[]).to_string(),
@@ -2689,6 +2717,15 @@ mod tests {
         assert_eq!(
             copies(&["/c/config.toml"], &["/c/a.tmp"]).to_string(),
             "remains in /c/config.toml and may remain in /c/a.tmp"
+        );
+        let unlisted = Copies {
+            unlisted: true,
+            ..copies(&["/c/config.toml"], &["/c"])
+        };
+        assert_eq!(
+            unlisted.to_string(),
+            "remains in /c/config.toml and may remain in /c (a directory that cannot be listed: \
+             make it readable so they can be found)"
         );
         assert_eq!(
             migration_advice("w", &copies(&[], &["/c/a.tmp"])),

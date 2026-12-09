@@ -234,7 +234,10 @@ config rewrite; when that is `false`, run `auth forget-plaintext` again to
 confirm it. A copy left behind by an interrupted earlier write of a profile
 that is not enrolled in the DPAPI store stays until you enroll the profile with
 `servicenow auth login --profile work --credential-store dpapi` and then run
-`auth forget-plaintext`. If you changed the
+`auth forget-plaintext`. When the config directory cannot be listed, such
+copies cannot be ruled out, so the directory itself is reported as a place a
+copy may remain, with the advice to make it readable: `forget-plaintext` finds
+and removes the copies in it only once its permissions let the tool list it. If you changed the
 password, bearer token or client secret in the config after migrating, the
 plaintext is the newer secret: `forget-plaintext` keeps it and asks you to
 store it with `servicenow auth login --profile work --credential-store dpapi`. A `password`

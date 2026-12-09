@@ -647,6 +647,52 @@ async fn retire_without_a_config_write_reports_young_staged_copies(command: &[&s
     );
 }
 
+/// What follows a config directory that cannot be listed in the places a
+/// plaintext copy may remain.
+const UNLISTED: &str = "(a directory that cannot be listed: make it readable so they can be found)";
+
+/// A config directory that cannot be listed hides any staged or leftover
+/// copy in it, so the directory is reported as a place a plaintext copy may
+/// remain, never read as holding none.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_unlistable_config_directory_may_hold_a_plaintext_copy() {
+    use std::os::unix::fs::PermissionsExt;
+    let rig = Rig::new();
+    let server = user_server().await;
+    assert!(rig.init_basic(&server, "dpapi", SECRET).status.success());
+    let dir = rig.config_dir();
+    std::fs::write(
+        dir.join("config.toml.fedcba9876543210.tmp"),
+        format!("[profiles.{}]\npassword = \"{SECRET}\"\n", rig.profile),
+    )
+    .unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    // Root lists any directory, so there is nothing hidden to report.
+    let unlistable = std::fs::read_dir(&dir).is_err();
+    let status = rig.run(
+        &["auth", "status", "--profile", &rig.profile, "-o", "json"],
+        "",
+    );
+    let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    if !unlistable {
+        return;
+    }
+    assert!(status.status.success(), "{}", message(&status));
+    assert_eq!(
+        json(&status)["plaintextLocations"],
+        serde_json::json!([dir.display().to_string()]),
+        "{}",
+        stdout(&status)
+    );
+    // Cleaning up cannot find the copies until the directory can be listed,
+    // so the advice says to make it readable.
+    let unlisted = format!("may remain in {} {UNLISTED}", dir.display());
+    assert!(verify.status.success(), "{}", message(&verify));
+    assert!(stderr(&verify).contains(&unlisted), "{}", stderr(&verify));
+}
+
 /// A staged copy of the configuration counts as a plaintext copy of the
 /// profile's credential only while it may hold one: a copy that holds it, or
 /// one that cannot be read as a configuration. A copy that parses and holds
