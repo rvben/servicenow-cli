@@ -200,9 +200,10 @@ impl ProfileConfig {
             && token.is_none()
     }
 
-    /// Whether the section keeps a credential in plaintext.
+    /// Whether the section keeps a credential in plaintext. A blank legacy
+    /// field holds none: the sign-in reads it as unset.
     pub(crate) fn holds_plaintext(&self) -> bool {
-        self.credential.is_some() || self.password.is_some() || self.token.is_some()
+        self.credential.is_some() || holds_secret(&self.password) || holds_secret(&self.token)
     }
 
     /// Drops the inline credential and the legacy fields.
@@ -214,18 +215,19 @@ impl ProfileConfig {
 
     /// Drops the inline credential and the legacy field `auth_type` reads:
     /// the plaintext a check against the stored credential covers. Returns
-    /// whether that removed anything, and the names of the legacy fields
-    /// another sign-in method reads, which stay.
+    /// whether that removed a secret, and the names of the legacy fields
+    /// another sign-in method reads that hold one, which stay. A blank
+    /// legacy field holds none.
     pub(crate) fn clear_superseded(&mut self, auth_type: AuthType) -> (bool, Vec<&'static str>) {
         let legacy = match auth_type {
             AuthType::Basic => self.password.take(),
             AuthType::Bearer | AuthType::OAuth => self.token.take(),
             AuthType::Browser => None,
         };
-        let removed = self.credential.take().is_some() || legacy.is_some();
+        let removed = self.credential.take().is_some() || holds_secret(&legacy);
         let kept = [("password", &self.password), ("token", &self.token)]
             .into_iter()
-            .filter(|(_, value)| value.is_some())
+            .filter(|(_, value)| holds_secret(value))
             .map(|(name, _)| name)
             .collect();
         (removed, kept)
@@ -1178,6 +1180,14 @@ fn env(name: &str) -> Option<String> {
     std::env::var(name)
         .ok()
         .and_then(|value| normalize(Some(value)))
+}
+
+/// Whether a legacy secret field holds a secret, as the sign-in reads it:
+/// set and not blank.
+fn holds_secret(value: &Option<String>) -> bool {
+    value
+        .as_deref()
+        .is_some_and(|value| !value.trim().is_empty())
 }
 
 fn normalize(value: Option<String>) -> Option<String> {

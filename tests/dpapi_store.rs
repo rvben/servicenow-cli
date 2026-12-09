@@ -522,6 +522,65 @@ async fn a_kept_legacy_field_is_never_reported_as_a_credential_copy() {
     );
 }
 
+/// A blank `password` or `token` holds no secret (the sign-in reads it as
+/// unset), so an enrolled profile whose only plaintext field is blank is
+/// reported as holding none: no notice, no copy, nothing to move.
+#[tokio::test]
+async fn a_blank_legacy_field_is_never_reported_as_plaintext() {
+    for field in ["password", "token"] {
+        let rig = Rig::new();
+        let server = user_server().await;
+        rig.seed_legacy(&server, Some("file"), SECRET);
+        let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+        assert!(migrate.status.success(), "{}", message(&migrate));
+        let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+        assert!(forgotten.status.success(), "{}", message(&forgotten));
+        let edited = rig.config().replacen(
+            "username = \"alice\"\n",
+            &format!("username = \"alice\"\n{field} = \"  \"\n"),
+            1,
+        );
+        std::fs::write(rig.config_path(), edited).unwrap();
+
+        let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
+        assert!(verify.status.success(), "{field}: {}", message(&verify));
+        assert!(
+            !stderr(&verify).contains("warning"),
+            "{field}: {}",
+            stderr(&verify)
+        );
+        let again = rig.run(
+            &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+            "",
+        );
+        assert!(again.status.success(), "{field}: {}", message(&again));
+        assert!(
+            stdout(&again).contains("no plaintext credential to move"),
+            "{field}: {}",
+            stdout(&again)
+        );
+        let status = rig.run(
+            &["auth", "status", "--offline", "--profile", &rig.profile],
+            "",
+        );
+        assert!(status.status.success(), "{field}: {}", message(&status));
+        assert_eq!(
+            json(&status)["plaintextLocations"],
+            serde_json::json!([]),
+            "{field}: {}",
+            stdout(&status)
+        );
+        let forget = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+        assert!(forget.status.success(), "{field}: {}", message(&forget));
+        assert_eq!(
+            json(&forget)["plaintextRemoved"],
+            false,
+            "{field}: {}",
+            stdout(&forget)
+        );
+    }
+}
+
 #[tokio::test]
 async fn forget_plaintext_removes_leftover_temporary_copies_holding_the_secret() {
     let rig = Rig::new();
