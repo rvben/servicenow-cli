@@ -483,9 +483,11 @@ async fn forget_plaintext_keeps_a_legacy_field_its_sign_in_never_compared() {
 }
 
 /// A legacy field the sign-in does not use is not a copy of the credential:
-/// once `forget-plaintext` removed the copy, neither it nor a later
-/// `auth migrate` reports a copy left or advises `forget-plaintext`, which
-/// keeps the field; they name the field to delete by hand instead.
+/// once `forget-plaintext` removed the copy, neither it, a later
+/// `auth migrate` nor `auth status` reports a copy left or advises
+/// `forget-plaintext`, which keeps the field; they name the field to delete
+/// by hand instead, also where `SERVICENOW_AUTH_TYPE` names the method that
+/// reads it.
 #[tokio::test]
 async fn a_kept_legacy_field_is_never_reported_as_a_credential_copy() {
     let rig = Rig::new();
@@ -499,27 +501,62 @@ async fn a_kept_legacy_field_is_never_reported_as_a_credential_copy() {
     std::fs::write(rig.config_path(), edited).unwrap();
     let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
     assert!(migrate.status.success(), "{}", message(&migrate));
+    let status_text = || {
+        let status = rig.run(
+            &[
+                "auth",
+                "status",
+                "--offline",
+                "--profile",
+                &rig.profile,
+                "-o",
+                "text",
+            ],
+            "",
+        );
+        assert!(status.status.success(), "{}", message(&status));
+        stdout(&status)
+    };
+    let text = status_text();
+    assert!(
+        text.contains(&format!(
+            "A plaintext copy of the credential remains in {}",
+            rig.config_path().display()
+        )),
+        "{text}"
+    );
 
     let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
     assert!(forgotten.status.success(), "{}", message(&forgotten));
     let text = stderr(&forgotten);
     assert!(text.contains("`token`"), "{text}");
     assert!(!text.contains("plaintext copy"), "{text}");
-
-    let again = rig.run(
-        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
-        "",
-    );
-    assert!(again.status.success(), "{}", message(&again));
-    let text = stdout(&again);
+    let text = status_text();
     assert!(
         text.contains("`token`") && text.contains("by hand"),
         "names the field to delete: {text}"
     );
-    assert!(
-        !text.contains("plaintext copy") && !text.contains("forget-plaintext --profile"),
-        "advises no forget-plaintext, which keeps the field: {text}"
-    );
+    assert!(!text.to_lowercase().contains("plaintext cop"), "{text}");
+
+    // `forget-plaintext` keeps the field under a method override that reads
+    // it too, so the advice is the same with one.
+    for env in [&[][..], &[("SERVICENOW_AUTH_TYPE", "bearer")][..]] {
+        let again = rig.run_with(
+            &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+            "",
+            env,
+        );
+        assert!(again.status.success(), "{env:?}: {}", message(&again));
+        let text = stdout(&again);
+        assert!(
+            text.contains("`token`") && text.contains("by hand"),
+            "{env:?} names the field to delete: {text}"
+        );
+        assert!(
+            !text.contains("plaintext copy") && !text.contains("forget-plaintext --profile"),
+            "{env:?} advises no forget-plaintext, which keeps the field: {text}"
+        );
+    }
 }
 
 /// A blank `password` or `token` holds no secret (the sign-in reads it as
@@ -674,6 +711,18 @@ async fn an_unlistable_config_directory_may_hold_a_plaintext_copy() {
         &["auth", "status", "--profile", &rig.profile, "-o", "json"],
         "",
     );
+    let status_text = rig.run(
+        &[
+            "auth",
+            "status",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "text",
+        ],
+        "",
+    );
     let verify = rig.run(&["auth", "verify", "--profile", &rig.profile], "");
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
     if !unlistable {
@@ -691,6 +740,13 @@ async fn an_unlistable_config_directory_may_hold_a_plaintext_copy() {
     let unlisted = format!("may remain in {} {UNLISTED}", dir.display());
     assert!(verify.status.success(), "{}", message(&verify));
     assert!(stderr(&verify).contains(&unlisted), "{}", stderr(&verify));
+    assert!(status_text.status.success(), "{}", message(&status_text));
+    let text = stdout(&status_text);
+    assert!(
+        text.contains(&format!("A plaintext copy of the credential {unlisted}")),
+        "{text}"
+    );
+    assert!(!text.contains("copies remain"), "{text}");
 }
 
 /// A staged copy of the configuration counts as a plaintext copy of the
@@ -4116,4 +4172,36 @@ async fn the_notice_reports_a_saved_method_the_stored_sign_in_does_not_match() {
     );
     let config = rig.config();
     assert!(!config.contains("fixture-saved-token"), "{config}");
+}
+
+/// Offline `doctor` text names the plaintext that remains as `auth status`
+/// text does, in place of the notice it never prints.
+#[tokio::test]
+async fn offline_doctor_text_names_the_plaintext_that_remains() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+    let doctor = rig.run(
+        &[
+            "doctor",
+            "--offline",
+            "--profile",
+            &rig.profile,
+            "-o",
+            "text",
+        ],
+        "",
+    );
+    assert!(doctor.status.success(), "{}", message(&doctor));
+    let text = stdout(&doctor);
+    assert!(
+        text.contains(&format!(
+            "A plaintext copy of the credential remains in {}",
+            rig.config_path().display()
+        )),
+        "{text}"
+    );
+    assert!(!stderr(&doctor).contains("warning:"), "{}", stderr(&doctor));
 }

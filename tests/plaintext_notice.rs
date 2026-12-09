@@ -566,6 +566,135 @@ async fn a_doctor_that_fails_after_its_report_prints_no_notice() {
     }
 }
 
+/// `auth status` and `auth migrate` read a legacy field by the method the
+/// commands sign in with, `SERVICENOW_AUTH_TYPE` included: a `token` a
+/// bearer sign-in uses is the credential's plaintext copy, never a field to
+/// delete by hand. Nor is a `password` the saved basic method reads, which
+/// every run without the override (and its token) uses.
+#[tokio::test]
+async fn a_legacy_field_is_read_by_the_method_the_environment_selects() {
+    let rig = Rig::new();
+    let server = MockServer::start().await;
+    seed(&rig, &server, "", "token = \"fixture-bearer-token\"\n");
+    let run = |args: &[&str]| {
+        let out = rig.run_with(args, "", &[("SERVICENOW_AUTH_TYPE", "bearer")]);
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let config = rig.config_path().display().to_string();
+    let status = run(&[
+        "auth",
+        "status",
+        "--offline",
+        "--profile",
+        &rig.profile,
+        "-o",
+        "text",
+    ]);
+    assert!(
+        status.contains(&format!(
+            "A plaintext copy of the credential remains in {config}"
+        )),
+        "{status}"
+    );
+    assert!(!status.contains("by hand"), "{status}");
+    let migrate = run(&["auth", "migrate", "--profile", &rig.profile, "-o", "text"]);
+    assert!(
+        migrate.contains(&format!("a plaintext copy remains in {config}")),
+        "{migrate}"
+    );
+    assert!(!migrate.contains("by hand"), "{migrate}");
+
+    // With and without a field the override reads: the password the saved
+    // method reads is a copy either way.
+    for fields in [
+        "password = \"fixture-password\"\ntoken = \"fixture-bearer-token\"\n",
+        "password = \"fixture-password\"\n",
+    ] {
+        let rig = Rig::new();
+        seed_basic(&rig, &server, fields);
+        let status = rig.run_with(
+            &[
+                "auth",
+                "status",
+                "--offline",
+                "--profile",
+                &rig.profile,
+                "-o",
+                "text",
+            ],
+            "",
+            &[
+                ("SERVICENOW_AUTH_TYPE", "bearer"),
+                ("SERVICENOW_TOKEN", "fixture-environment-token"),
+            ],
+        );
+        assert!(status.status.success(), "{}", stderr(&status));
+        let text = stdout(&status);
+        assert!(text.contains("Authentication: bearer"), "{text}");
+        assert!(
+            text.contains(&format!(
+                "A plaintext copy of the credential remains in {}",
+                rig.config_path().display()
+            )),
+            "{text}"
+        );
+        assert!(!text.contains("by hand"), "{text}");
+    }
+}
+
+/// A field the saved method reads stays a copy of the enrolled credential
+/// when `SERVICENOW_AUTH_TYPE` selects another method: `forget-plaintext`,
+/// which clears by the saved method, removes it, so `auth migrate` and
+/// `auth status` name it as a copy, never as a field to delete by hand.
+#[tokio::test]
+async fn an_override_keeps_the_saved_method_s_field_a_copy() {
+    let rig = Rig::new();
+    let server = MockServer::start().await;
+    seed(
+        &rig,
+        &server,
+        "auth_type = \"bearer\"\n",
+        "token = \"fixture-bearer-token\"\n",
+    );
+    let enroll = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(enroll.status.success(), "{}", stderr(&enroll));
+    let run = |args: &[&str]| {
+        let out = rig.run_with(
+            args,
+            "",
+            &[
+                ("SERVICENOW_AUTH_TYPE", "basic"),
+                ("SERVICENOW_PASSWORD", "fixture-environment-password"),
+            ],
+        );
+        assert!(out.status.success(), "{}", stderr(&out));
+        stdout(&out)
+    };
+    let config = rig.config_path().display().to_string();
+    let migrate = run(&["auth", "migrate", "--profile", &rig.profile, "-o", "text"]);
+    assert!(
+        migrate.contains(&format!("a plaintext copy remains in {config}")),
+        "{migrate}"
+    );
+    assert!(!migrate.contains("by hand"), "{migrate}");
+    let status = run(&[
+        "auth",
+        "status",
+        "--offline",
+        "--profile",
+        &rig.profile,
+        "-o",
+        "text",
+    ]);
+    assert!(
+        status.contains(&format!(
+            "A plaintext copy of the credential remains in {config}"
+        )),
+        "{status}"
+    );
+}
+
 /// A `doctor` whose checks pass reports the plaintext in its output and
 /// prints no notice.
 #[tokio::test]

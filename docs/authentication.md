@@ -244,7 +244,18 @@ store it with `servicenow auth login --profile work --credential-store dpapi`. A
 or `token` field that the profile's sign-in method does not use (a `token` on a
 basic profile, say) was never compared with the DPAPI entry, so
 `forget-plaintext` leaves it in the config, lists it among the remaining
-plaintext locations and warns; delete it by hand if you no longer need it. On WSL2 and Windows
+plaintext locations and warns; delete it by hand if you no longer need it.
+For a profile that is not in the DPAPI store,
+`auth status` and `auth migrate` also read the fields by the method the
+commands sign in with, which `SERVICENOW_AUTH_TYPE` can override, and never
+advise deleting one that method or the saved one reads. A profile in the
+DPAPI store refuses an override to a method its stored sign-in was not made
+for and reads no field under one, so for it they follow the saved method, as
+`forget-plaintext` does. When the override selects
+the method of the stored sign-in but the config saves another, `auth verify`
+and `auth forget-plaintext`, which check the saved method, refuse it, so the
+notice reports the mismatch and advises signing in again with
+`servicenow auth login --profile work --credential-store dpapi`. On WSL2 and Windows
 the first credential load of a legacy `file` profile migrates it automatically. A
 profile saved with `--credential-store plaintext` keeps its plaintext by
 choice, so `auth migrate` leaves it alone; move it with

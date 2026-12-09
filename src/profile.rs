@@ -1505,19 +1505,31 @@ fn unused_fields(unused: &[&str]) -> (String, &'static str) {
 /// The plaintext at `paths`, as [`locations`] lists them for `profile`, split
 /// as `forget-plaintext` treats it: the copies of the credential, which it
 /// removes, and the legacy fields of the config file the profile's sign-in
-/// does not use, which it keeps. The config file is a copy while its section
-/// holds what the sign-in reads, or a sign-in method that cannot be read.
+/// does not use, which it keeps. `forget-plaintext` clears the field of the
+/// saved method. Without an enrollment record the commands read the field
+/// of the method `SERVICENOW_AUTH_TYPE` makes them use, so that one is a
+/// copy too; with one they refuse a different method and read neither. The
+/// config file is a copy where a method that decides cannot be read.
 pub fn remaining_plaintext(
     profile: &str,
     paths: &[PathBuf],
 ) -> Result<(Copies, Vec<&'static str>), ApiError> {
-    let file = load_pair()?.file;
-    let (in_file, unused) = file
+    let pair = load_pair()?;
+    let recorded = !matches!(pair.records.state(profile), RecordState::Absent);
+    let (in_file, unused) = pair
+        .file
         .section(profile)
         .map(ProfileConfig::trimmed)
         .and_then(|section| {
-            let auth_type = auth_type_of(&section).ok()?;
-            Some(section.clone().clear_superseded(auth_type))
+            let saved = auth_type_of(&section).ok()?;
+            let mut section = section.clone();
+            let (in_saved, unused) = section.clear_superseded(saved);
+            if recorded {
+                return Some((in_saved, unused));
+            }
+            let used = crate::config::effective_auth_type(&section).ok()?;
+            let (in_used, unused) = section.clear_superseded(used);
+            Some((in_saved || in_used, unused))
         })
         .unwrap_or((true, Vec::new()));
     let config = config_path();

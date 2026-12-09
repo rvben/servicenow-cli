@@ -482,11 +482,7 @@ impl Config {
             .or_else(|| env("SERVICENOW_INSTANCE"))
             .or_else(|| normalize(file_profile.instance.clone()))
             .ok_or_else(|| ApiError::InvalidInput("No ServiceNow instance configured.".into()))?;
-        let auth_type = env("SERVICENOW_AUTH_TYPE")
-            .or_else(|| normalize(file_profile.auth_type.clone()))
-            .map(|value| value.parse())
-            .transpose()?
-            .unwrap_or_default();
+        let auth_type = effective_auth_type(&file_profile)?;
         let username = normalize(username_arg)
             .or_else(|| env("SERVICENOW_USERNAME"))
             .or_else(|| normalize(file_profile.username.clone()));
@@ -1174,6 +1170,17 @@ pub(crate) fn config_dir() -> Option<PathBuf> {
             .or_else(|| dirs::home_dir().map(|home| home.join(".config")))
             .map(|path| path.join("servicenow"))
     }
+}
+
+/// The method the commands sign in with for a profile whose config section
+/// is `section`: the one `SERVICENOW_AUTH_TYPE` names, or else the saved one,
+/// or basic, which earlier versions read when they saved none.
+pub(crate) fn effective_auth_type(section: &ProfileConfig) -> Result<AuthType, ApiError> {
+    env("SERVICENOW_AUTH_TYPE")
+        .or_else(|| normalize(section.auth_type.clone()))
+        .map(|value| value.parse())
+        .transpose()
+        .map(Option::unwrap_or_default)
 }
 
 fn env(name: &str) -> Option<String> {

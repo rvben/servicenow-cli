@@ -2519,7 +2519,9 @@ fn with_storage(mut value: serde_json::Value, config: &Config) -> serde_json::Va
     value
 }
 
-fn print_storage_notes(storage: &serde_json::Value) {
+/// Prints the notes of the storage report for `profile` that the text output
+/// of `auth status` and `doctor` adds below its lines.
+fn print_storage_notes(storage: &serde_json::Value, profile: &str) {
     match storage.get("powershell") {
         Some(serde_json::Value::String(path)) => outln!("PowerShell: {path}"),
         Some(_) => outln!(
@@ -2531,8 +2533,23 @@ fn print_storage_notes(storage: &serde_json::Value) {
     if let Some(places) = storage["plaintextLocations"].as_array()
         && !places.is_empty()
     {
-        let places: Vec<&str> = places.iter().filter_map(|place| place.as_str()).collect();
-        outln!("Plaintext copies remain in: {}", places.join(", "));
+        let places: Vec<std::path::PathBuf> = places
+            .iter()
+            .filter_map(|place| place.as_str().map(std::path::PathBuf::from))
+            .collect();
+        // Split as `forget-plaintext` treats them: copies known to hold the
+        // credential, places that may hold one, and legacy fields it keeps.
+        let (copies, unused) = profile::remaining_plaintext(profile, &places)
+            .unwrap_or_else(|_| (profile::Copies::of(profile, &places), Vec::new()));
+        if !copies.is_empty() {
+            outln!("A plaintext copy of the credential {copies}.");
+        }
+        if !unused.is_empty() {
+            outln!(
+                "{}.",
+                profile::unused_fields_advice(&config_path(), &unused)
+            );
+        }
     }
     if let Some(path) = storage["keptBrowserProfile"].as_str() {
         outln!("A kept browser profile at {path} holds cookies outside the DPAPI guarantee.");
@@ -2611,7 +2628,7 @@ fn render_offline_auth_status(config: &Config, output: &OutputConfig) {
             config.auth_type.as_str(),
             credential_detail(config)
         );
-        print_storage_notes(&value);
+        print_storage_notes(&value, &config.profile);
     }
 }
 
@@ -2647,6 +2664,7 @@ fn render_offline_doctor(config: &Config, output: &OutputConfig) {
                 check["detail"].as_str().unwrap_or("")
             );
         }
+        print_storage_notes(&checks[1], &config.profile);
     }
 }
 
@@ -2693,7 +2711,7 @@ async fn run_auth_status(
             config.auth_type.as_str(),
             credential_detail(config)
         );
-        print_storage_notes(&value);
+        print_storage_notes(&value, &config.profile);
     }
     Ok(())
 }
@@ -2844,7 +2862,7 @@ async fn run_doctor(
                 check["detail"].as_str().unwrap_or("")
             );
         }
-        print_storage_notes(&result["checks"][2]);
+        print_storage_notes(&result["checks"][2], &metadata.profile);
         if ok {
             outln!("\nReady.");
         }
