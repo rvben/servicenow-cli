@@ -2,6 +2,33 @@
 
 All notable changes are documented here. Versions follow Semantic Versioning.
 
+## [0.6.9](https://github.com/rvben/servicenow-cli/compare/v0.6.8...v0.6.9) - 2026-12-09
+
+### Added
+
+- warn when a command reads a plaintext credential the user never chose ([6b2b785](https://github.com/rvben/servicenow-cli/commit/6b2b7854dde23d6d14d66d059ceb75b9387f09c6))
+
+### Fixed
+
+- read a secret piped from PowerShell without its byte-order mark ([154cc03](https://github.com/rvben/servicenow-cli/commit/154cc034a8e5ccc663ac6e17fffa62113a27cc69))
+- refuse an OAuth redirect URI on port 0 instead of waiting for a callback that cannot arrive ([31b3039](https://github.com/rvben/servicenow-cli/commit/31b3039a4f116642832f239ec26a767ffb3a80ff))
+- keep legacy fields a new sign-in does not use instead of dropping them ([bb59ecf](https://github.com/rvben/servicenow-cli/commit/bb59ecf5dea96d5a3c2ec32552ba26c5de8e8a6c))
+- treat a plaintext marker beside a DPAPI enrollment as a leftover in auth migrate ([7db723d](https://github.com/rvben/servicenow-cli/commit/7db723db996b2a768f685b177b29c95f059cfc36))
+- refuse plaintext cleanup for saved settings the stored sign-in was not made for ([529b696](https://github.com/rvben/servicenow-cli/commit/529b696c024ac9b6c64bbc1c5fd7a1d0d89a1f75))
+- say in status and doctor text which plaintext is a copy of the credential ([3b83ac2](https://github.com/rvben/servicenow-cli/commit/3b83ac25e6a263ba871ef42aa4bf813e02120a29))
+- report an unlistable config directory as a place a plaintext copy may remain ([2f37f4e](https://github.com/rvben/servicenow-cli/commit/2f37f4e480389d97019f4194b599c6f6c0efd828))
+- never count a blank legacy password or token as a plaintext credential ([c6e828d](https://github.com/rvben/servicenow-cli/commit/c6e828d1ffc0a73b4e13aa83862398e0297e41a1))
+- never report a kept unused legacy field as a plaintext copy of the credential ([9f75c2b](https://github.com/rvben/servicenow-cli/commit/9f75c2b13c444f5bfab1587789a391a650970ff3))
+- lead to storing a plaintext secret changed after migration, not to forget-plaintext ([6e04dc4](https://github.com/rvben/servicenow-cli/commit/6e04dc45864561d829ab58eec62574effc782d9e))
+- never echo a saved redirect URI that may hold a password in sign-in advice ([d3592ad](https://github.com/rvben/servicenow-cli/commit/d3592adbe16bd72f8d23de781f0f211df27e2ada))
+- say a leftover plaintext copy that cannot be read may hold the credential ([e57ef75](https://github.com/rvben/servicenow-cli/commit/e57ef75b66b0aa45ee756281d9c582c0536c879e))
+- read a blank OAuth redirect URI as unset when signing in again ([94849a9](https://github.com/rvben/servicenow-cli/commit/94849a95610d11bf0a8621a038641d082aae8aec))
+- never open a FIFO when scanning for leftover plaintext copies ([d9f16b5](https://github.com/rvben/servicenow-cli/commit/d9f16b586677039c3cfcaed6e0ec1772060d0a90))
+- quote advised commands for PowerShell on Windows and keep them on one line ([331086e](https://github.com/rvben/servicenow-cli/commit/331086e7fcac88235c036b1923ae5f09b1022bab))
+- sign in again over a blank or unreadable saved auth_type ([51f7416](https://github.com/rvben/servicenow-cli/commit/51f7416a42096e28921ca6a9396eb534292ee53e))
+- name commands in advice that work for every profile ([71df55c](https://github.com/rvben/servicenow-cli/commit/71df55c5215d4d9e129d3c17d3ae652579bd220a))
+- report a staged config copy as plaintext only when it may hold the credential ([809502f](https://github.com/rvben/servicenow-cli/commit/809502f84583829aba62aa3fe859553cec4cb9a0))
+
 ## [0.6.8](https://github.com/rvben/servicenow-cli/compare/v0.6.7...v0.6.8) - 2026-12-08
 
 ### Fixed
