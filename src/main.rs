@@ -1253,7 +1253,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
             } else if !migrated && remaining.is_empty() {
                 outln!("Profile {profile} has no plaintext credential to move.");
             } else if !migrated {
-                let copies = profile::Copies::of(&profile, &remaining);
+                let (copies, unused) = profile::remaining_plaintext(&profile, &remaining)?;
                 // The check `forget-plaintext` makes: when it fails, so
                 // would the cleanup, so its failure is the answer.
                 let newer = if enrolled {
@@ -1263,6 +1263,13 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
                 };
                 if let Some(steps) = newer {
                     outln!("Profile {profile} has no credential left to move, but {steps}.");
+                } else if copies.is_empty() {
+                    // Only legacy fields the sign-in does not use remain,
+                    // which `forget-plaintext` keeps.
+                    outln!(
+                        "Profile {profile} has no credential to move, but {}.",
+                        profile::unused_fields_advice(&config_path(), &unused)
+                    );
                 } else if enrolled {
                     outln!(
                         "Profile {profile} has no credential left to move, but a plaintext copy {copies}; run `servicenow auth verify {option}`, then `servicenow auth forget-plaintext {option}`.",
@@ -1283,7 +1290,7 @@ async fn run(cli: Cli) -> Result<(), ApiError> {
         Command::Auth(AuthCommand::ForgetPlaintext) => {
             let profile = command_profile(profile_override.as_deref())?;
             let forgotten = profile::forget_plaintext(&profile)?;
-            report_remaining(&profile, &forgotten.remaining);
+            report_remaining(&profile, &forgotten.copies);
             if output.json {
                 output.value(&serde_json::json!({
                     "profile": profile,

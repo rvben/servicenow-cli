@@ -1094,8 +1094,13 @@ fn require_section(profile: &str) -> Result<(), ApiError> {
 pub struct Forgotten {
     /// Whether a plaintext copy was removed from the file or a leftover.
     pub removed: bool,
-    /// Plaintext copies that remain on disk.
+    /// Plaintext that remains on disk: copies of the credential, and the
+    /// config file while it keeps legacy fields the sign-in does not use.
     pub remaining: Vec<PathBuf>,
+    /// The copies of the credential among `remaining`. The config file no
+    /// longer holds one: what plaintext stays in it are the kept fields
+    /// named in their own warnings.
+    pub copies: Vec<PathBuf>,
     /// Whether the rewritten config file is confirmed on disk.
     pub confirmed: bool,
 }
@@ -1187,9 +1192,17 @@ pub fn forget_plaintext(profile: &str) -> Result<Forgotten, ApiError> {
         ));
     }
     let in_leftovers = remove_leftovers(profile);
+    let remaining = locations(profile, &file);
+    let config = config_path();
+    let copies = remaining
+        .iter()
+        .filter(|path| **path != config)
+        .cloned()
+        .collect();
     Ok(Forgotten {
         removed: in_file || in_leftovers,
-        remaining: locations(profile, &file),
+        remaining,
+        copies,
         confirmed: commit == Commit::Confirmed,
     })
 }
@@ -1436,6 +1449,38 @@ pub fn remaining_plaintext_notice(
     config: &Path,
     unused: &[&str],
 ) -> Option<String> {
+    let (fields, pronoun) = unused_fields(unused);
+    match (copies.is_empty(), unused.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(format!(
+            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}",
+            cleanup_steps(profile)
+        )),
+        (false, false) => Some(format!(
+            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}, and delete {fields}, from {} by hand if you no longer need {pronoun}",
+            cleanup_steps(profile),
+            one_line(config)
+        )),
+        (true, false) => Some(format!(
+            "profile {profile} is in the DPAPI store, but {}",
+            unused_fields_advice(config, unused)
+        )),
+    }
+}
+
+/// That `config` still holds the legacy `unused` fields, which `forget-plaintext`
+/// keeps, and to delete them by hand if they are no longer needed.
+pub fn unused_fields_advice(config: &Path, unused: &[&str]) -> String {
+    let (fields, pronoun) = unused_fields(unused);
+    format!(
+        "{} still holds {fields}; delete {pronoun} by hand if you no longer need {pronoun}",
+        one_line(config)
+    )
+}
+
+/// The legacy `unused` fields, which the sign-in does not use and
+/// `forget-plaintext` keeps, for a message, with the pronoun for them.
+fn unused_fields(unused: &[&str]) -> (String, &'static str) {
     let fields = unused
         .iter()
         .map(|field| format!("`{field}`"))
@@ -1446,25 +1491,39 @@ pub fn remaining_plaintext_notice(
     } else {
         ("fields", "them")
     };
-    let unused = format!(
-        "the legacy {fields} {noun}, which its sign-in does not use and `forget-plaintext` keeps"
-    );
-    match (copies.is_empty(), fields.is_empty()) {
-        (true, true) => None,
-        (false, true) => Some(format!(
-            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}",
-            cleanup_steps(profile)
-        )),
-        (false, false) => Some(format!(
-            "profile {profile} is in the DPAPI store, but a plaintext copy of its credential {copies}; {}, and delete {unused}, from {} by hand if you no longer need {pronoun}",
-            cleanup_steps(profile),
-            one_line(config)
-        )),
-        (true, false) => Some(format!(
-            "profile {profile} is in the DPAPI store, but {} still holds {unused}; delete {pronoun} by hand if you no longer need {pronoun}",
-            one_line(config)
-        )),
-    }
+    (
+        format!(
+            "the legacy {fields} {noun}, which its sign-in does not use and `forget-plaintext` keeps"
+        ),
+        pronoun,
+    )
+}
+
+/// The plaintext at `paths`, as [`locations`] lists them for `profile`, split
+/// as `forget-plaintext` treats it: the copies of the credential, which it
+/// removes, and the legacy fields of the config file the profile's sign-in
+/// does not use, which it keeps. The config file is a copy while its section
+/// holds what the sign-in reads, or a sign-in method that cannot be read.
+pub fn remaining_plaintext(
+    profile: &str,
+    paths: &[PathBuf],
+) -> Result<(Copies, Vec<&'static str>), ApiError> {
+    let file = load_pair()?.file;
+    let (in_file, unused) = file
+        .section(profile)
+        .map(ProfileConfig::trimmed)
+        .and_then(|section| {
+            let auth_type = auth_type_of(&section).ok()?;
+            Some(section.clone().clear_superseded(auth_type))
+        })
+        .unwrap_or((true, Vec::new()));
+    let config = config_path();
+    let copies: Vec<_> = paths
+        .iter()
+        .filter(|path| in_file || **path != config)
+        .cloned()
+        .collect();
+    Ok((Copies::of(profile, &copies), unused))
 }
 
 /// Plaintext copies of a profile's credential, for a message: those known to

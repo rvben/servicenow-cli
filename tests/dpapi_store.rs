@@ -482,6 +482,46 @@ async fn forget_plaintext_keeps_a_legacy_field_its_sign_in_never_compared() {
     );
 }
 
+/// A legacy field the sign-in does not use is not a copy of the credential:
+/// once `forget-plaintext` removed the copy, neither it nor a later
+/// `auth migrate` reports a copy left or advises `forget-plaintext`, which
+/// keeps the field; they name the field to delete by hand instead.
+#[tokio::test]
+async fn a_kept_legacy_field_is_never_reported_as_a_credential_copy() {
+    let rig = Rig::new();
+    let server = user_server().await;
+    rig.seed_legacy(&server, Some("file"), SECRET);
+    let edited = rig.config().replacen(
+        "username = \"alice\"\n",
+        "username = \"alice\"\ntoken = \"stray-token-never-migrated\"\n",
+        1,
+    );
+    std::fs::write(rig.config_path(), edited).unwrap();
+    let migrate = rig.run(&["auth", "migrate", "--profile", &rig.profile], "");
+    assert!(migrate.status.success(), "{}", message(&migrate));
+
+    let forgotten = rig.run(&["auth", "forget-plaintext", "--profile", &rig.profile], "");
+    assert!(forgotten.status.success(), "{}", message(&forgotten));
+    let text = stderr(&forgotten);
+    assert!(text.contains("`token`"), "{text}");
+    assert!(!text.contains("plaintext copy"), "{text}");
+
+    let again = rig.run(
+        &["auth", "migrate", "--profile", &rig.profile, "-o", "text"],
+        "",
+    );
+    assert!(again.status.success(), "{}", message(&again));
+    let text = stdout(&again);
+    assert!(
+        text.contains("`token`") && text.contains("by hand"),
+        "names the field to delete: {text}"
+    );
+    assert!(
+        !text.contains("plaintext copy") && !text.contains("forget-plaintext --profile"),
+        "advises no forget-plaintext, which keeps the field: {text}"
+    );
+}
+
 #[tokio::test]
 async fn forget_plaintext_removes_leftover_temporary_copies_holding_the_secret() {
     let rig = Rig::new();
