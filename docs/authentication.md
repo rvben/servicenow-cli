@@ -206,6 +206,14 @@ instance, authentication type and Windows user, so a sign-in is never sent to a
 different instance. A request that finds the store unavailable fails with a
 retryable error and sends nothing.
 
+A stored sign-in belongs to your user (on WSL2, the distro and Linux user)
+and the profile name, not to the configuration directory, in every store:
+the keychain and Credential Manager key it by profile name too. Two
+configuration directories (`SERVICENOW_CONFIG_DIR`) with a profile of the
+same name, instance and account share one stored sign-in, so signing in or
+out in one also changes the other. Give the profiles different names to
+keep them apart.
+
 When no keychain is available, `auto` fails and names the plaintext option
 instead of writing a file. Plaintext storage is explicit. `--insecure-storage` is an alias for
 `--credential-store plaintext`. The file is created with mode `0600` on Unix,
