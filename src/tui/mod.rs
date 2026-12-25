@@ -3,7 +3,7 @@
 // STORY: See the active instance and query, scan records, unfold incidents into overview, activity, file, and SLA evidence, then return to the shell with context intact.
 // FIRST VIEWPORT: Identity and location span the top; a dominant record ledger and persistent detail sheet share the field; incident inspection expands into a four-view workspace.
 // FORM: Operations ledger, seventh grounded direction; seed 221c1ea6. Signature interaction: the selected ledger row unfolds into a progressively loaded incident workspace.
-// FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, DESIGN.md, and every shipping raster carrying its provenance
+// FINISH: unreviewed and undocumented is unfinished; this build ends with the finish review, the verdict, and every shipping raster carrying its provenance
 
 mod actions;
 mod cancel;
